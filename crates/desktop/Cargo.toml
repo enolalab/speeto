@@ -1,0 +1,18 @@
+[package]
+name = "framewise"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+localizer-core = { path = "../core" }
+iced = { version = "=0.13.1", default-features = false, features = ["wgpu", "tiny-skia", "image", "tokio"] }
+iced_video_player = "=0.5.0"
+gstreamer = "=0.22.8"
+directories = "6"
+tokio = { version = "1", features = ["rt"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "=0.17.2", default-features = false, features = ["gtk3"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "=0.17.2", default-features = false }
