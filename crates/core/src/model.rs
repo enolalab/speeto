@@ -1,9 +1,230 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    En,
+    #[default]
+    Vi,
+    Cn,
+    Fr,
+    Es,
+    Jp,
+    Kr,
+    Br,
+    Ru,
+}
+
+impl Language {
+    pub const ALL: [Self; 9] = [
+        Self::En,
+        Self::Vi,
+        Self::Cn,
+        Self::Fr,
+        Self::Es,
+        Self::Jp,
+        Self::Kr,
+        Self::Br,
+        Self::Ru,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::En => "EN",
+            Self::Vi => "VI",
+            Self::Cn => "CN",
+            Self::Fr => "FR",
+            Self::Es => "ES",
+            Self::Jp => "JP",
+            Self::Kr => "KR",
+            Self::Br => "BR",
+            Self::Ru => "RU",
+        }
+    }
+
+    pub const fn iso_code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Vi => "vi",
+            Self::Cn => "zh",
+            Self::Fr => "fr",
+            Self::Es => "es",
+            Self::Jp => "ja",
+            Self::Kr => "ko",
+            Self::Br => "pt",
+            Self::Ru => "ru",
+        }
+    }
+
+    pub const fn file_suffix(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Vi => "vi",
+            Self::Cn => "zh",
+            Self::Fr => "fr",
+            Self::Es => "es",
+            Self::Jp => "ja",
+            Self::Kr => "ko",
+            Self::Br => "pt-br",
+            Self::Ru => "ru",
+        }
+    }
+
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Vi => "Tiếng Việt",
+            Self::Cn => "简体中文",
+            Self::Fr => "Français",
+            Self::Es => "Español",
+            Self::Jp => "日本語",
+            Self::Kr => "한국어",
+            Self::Br => "Português (BR)",
+            Self::Ru => "Русский",
+        }
+    }
+
+    pub const fn english_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Vi => "Vietnamese",
+            Self::Cn => "Simplified Chinese",
+            Self::Fr => "French",
+            Self::Es => "Spanish",
+            Self::Jp => "Japanese",
+            Self::Kr => "Korean",
+            Self::Br => "Brazilian Portuguese",
+            Self::Ru => "Russian",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::En => "EN · English",
+            Self::Vi => "VI · Tiếng Việt",
+            Self::Cn => "CN · 简体中文",
+            Self::Fr => "FR · Français",
+            Self::Es => "ES · Español",
+            Self::Jp => "JP · 日本語",
+            Self::Kr => "KR · 한국어",
+            Self::Br => "BR · Português (BR)",
+            Self::Ru => "RU · Русский",
+        }
+    }
+
+    pub const fn max_line_chars(self) -> usize {
+        match self {
+            Self::Cn | Self::Jp => 20,
+            Self::Kr => 28,
+            _ => 42,
+        }
+    }
+
+    pub const fn uses_no_space_wrapping(self) -> bool {
+        matches!(self, Self::Cn | Self::Jp)
+    }
+}
+
+impl fmt::Display for Language {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceLanguage {
+    #[default]
+    Auto,
+    En,
+    Vi,
+    Cn,
+    Fr,
+    Es,
+    Jp,
+    Kr,
+    Br,
+    Ru,
+}
+
+impl SourceLanguage {
+    pub const ALL: [Self; 10] = [
+        Self::Auto,
+        Self::En,
+        Self::Vi,
+        Self::Cn,
+        Self::Fr,
+        Self::Es,
+        Self::Jp,
+        Self::Kr,
+        Self::Br,
+        Self::Ru,
+    ];
+
+    pub const fn as_language(self) -> Option<Language> {
+        match self {
+            Self::Auto => None,
+            Self::En => Some(Language::En),
+            Self::Vi => Some(Language::Vi),
+            Self::Cn => Some(Language::Cn),
+            Self::Fr => Some(Language::Fr),
+            Self::Es => Some(Language::Es),
+            Self::Jp => Some(Language::Jp),
+            Self::Kr => Some(Language::Kr),
+            Self::Br => Some(Language::Br),
+            Self::Ru => Some(Language::Ru),
+        }
+    }
+
+    pub const fn whisper_code(self) -> Option<&'static str> {
+        match self.as_language() {
+            Some(lang) => Some(lang.iso_code()),
+            None => None,
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self.as_language() {
+            Some(lang) => lang.code(),
+            None => "AUTO",
+        }
+    }
+
+    pub const fn english_name(self) -> &'static str {
+        match self.as_language() {
+            Some(lang) => lang.english_name(),
+            None => "Auto-detected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Prefs {
+    #[serde(default)]
+    pub ui_lang: Language,
+    #[serde(default)]
+    pub default_source_lang: SourceLanguage,
+    #[serde(default)]
+    pub default_target_lang: Language,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            ui_lang: Language::Vi,
+            default_source_lang: SourceLanguage::Auto,
+            default_target_lang: Language::Vi,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Status {
     Draft,
+    Queued,
     Running,
     Paused,
     Interrupted,
@@ -105,6 +326,10 @@ pub struct Settings {
     pub title: String,
     pub domain: String,
     pub audience: String,
+    #[serde(default)]
+    pub source_lang: SourceLanguage,
+    #[serde(default)]
+    pub target_lang: Language,
     pub profile: Profile,
     pub privacy: Privacy,
     pub max_minutes: u16,
@@ -127,6 +352,8 @@ impl Settings {
                 .collect(),
             domain: "Giáo dục tổng quát".into(),
             audience: "Người mới bắt đầu".into(),
+            source_lang: SourceLanguage::Auto,
+            target_lang: Language::Vi,
             profile: Profile::Balanced,
             privacy: Privacy::Internal,
             max_minutes: 60,
@@ -187,6 +414,30 @@ pub struct Health {
     pub ffprobe: bool,
     pub provider: String,
     pub mode: String,
+    #[serde(default)]
+    pub colab_cli: bool,
+    #[serde(default)]
+    pub live_provider: bool,
+    #[serde(default)]
+    pub yt_dlp: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSettings {
+    pub domain: String,
+    pub audience: String,
+    #[serde(default)]
+    pub source_lang: SourceLanguage,
+    #[serde(default)]
+    pub target_lang: Language,
+    pub profile: Profile,
+    pub privacy: Privacy,
+    pub max_minutes: u16,
+    pub max_cu: f64,
+    pub glossary: String,
+    pub simulated_consent: bool,
+    pub scenario: Scenario,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

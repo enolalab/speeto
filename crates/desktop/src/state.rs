@@ -2,14 +2,16 @@ use crate::playback::Player;
 use directories::BaseDirs;
 use iced::widget::text_editor;
 use iced::{event, keyboard, time, window, Event, Size, Subscription, Task};
+use localizer_core::colab::SwitchableProvider;
 use localizer_core::demo;
 use localizer_core::media::Ffmpeg;
 use localizer_core::model::*;
-use localizer_core::provider::MockColab;
+use localizer_core::youtube::{YoutubeItem, YoutubePlaylist};
 use localizer_core::Localizer;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Reply<T> = Result<T, String>;
 
@@ -29,8 +31,8 @@ pub const AUDIENCES: [&str; 4] = [
 ];
 pub const STEPS: [&str; 6] = [
     "Chuẩn bị dữ liệu",
-    "Nhận dạng tiếng Anh",
-    "Dịch sang tiếng Việt",
+    "Nhận dạng giọng nói",
+    "Dịch sang ngôn ngữ đầu ra",
     "Kiểm tra bản dịch",
     "Biên tập bài giảng",
     "Lưu kết quả",
@@ -57,6 +59,8 @@ pub enum DraftField {
     Title(String),
     Domain(String),
     Audience(String),
+    SourceLanguage(SourceLanguage),
+    TargetLanguage(Language),
     Profile(Profile),
     Privacy(Privacy),
     Subtitle(Option<String>),
@@ -114,6 +118,8 @@ impl Draft {
             DraftField::Title(value) => self.settings.title = value,
             DraftField::Domain(value) => self.settings.domain = value,
             DraftField::Audience(value) => self.settings.audience = value,
+            DraftField::SourceLanguage(value) => self.settings.source_lang = value,
+            DraftField::TargetLanguage(value) => self.settings.target_lang = value,
             DraftField::Profile(value) => self.settings.profile = value,
             DraftField::Privacy(value) => self.settings.privacy = value,
             DraftField::Subtitle(value) => self.settings.subtitle_id = value,
@@ -126,10 +132,117 @@ impl Draft {
 }
 
 #[derive(Debug)]
+pub struct BatchDraft {
+    pub selected_ids: Vec<String>,
+    pub domain: String,
+    pub audience: String,
+    pub source_lang: SourceLanguage,
+    pub target_lang: Language,
+    pub profile: Profile,
+    pub privacy: Privacy,
+    pub minutes: String,
+    pub budget: String,
+    pub glossary: text_editor::Content,
+    pub consent: bool,
+    pub scenario: Scenario,
+    pub advanced: bool,
+}
+
+impl BatchDraft {
+    pub fn new(selected_ids: Vec<String>, prefs: Prefs) -> Self {
+        Self {
+            selected_ids,
+            domain: "Giáo dục tổng quát".into(),
+            audience: "Người mới bắt đầu".into(),
+            source_lang: prefs.default_source_lang,
+            target_lang: prefs.default_target_lang,
+            profile: Profile::Balanced,
+            privacy: Privacy::Internal,
+            minutes: "60".into(),
+            budget: "5".into(),
+            glossary: text_editor::Content::new(),
+            consent: false,
+            scenario: Scenario::Normal,
+            advanced: false,
+        }
+    }
+
+    pub fn validated(&self) -> Option<BatchSettings> {
+        let minutes = self.minutes.parse::<u16>().ok()?;
+        let budget = self.budget.parse::<f64>().ok()?;
+        let glossary = self.glossary.text().trim_end_matches('\n').to_string();
+        if self.selected_ids.is_empty()
+            || !self.consent
+            || matches!(self.profile, Profile::LocalOnly)
+            || matches!(self.privacy, Privacy::Restricted)
+            || glossary.chars().count() > 4000
+            || !(1..=180).contains(&minutes)
+            || !(0.0..=100.0).contains(&budget)
+        {
+            return None;
+        }
+        Some(BatchSettings {
+            domain: self.domain.clone(),
+            audience: self.audience.clone(),
+            source_lang: self.source_lang,
+            target_lang: self.target_lang,
+            profile: self.profile,
+            privacy: self.privacy,
+            max_minutes: minutes,
+            max_cu: budget,
+            glossary,
+            simulated_consent: self.consent,
+            scenario: self.scenario,
+        })
+    }
+
+    fn set(&mut self, field: DraftField) {
+        match field {
+            DraftField::Domain(value) => self.domain = value,
+            DraftField::Audience(value) => self.audience = value,
+            DraftField::SourceLanguage(value) => {
+                self.source_lang = value;
+                self.consent = false;
+            }
+            DraftField::TargetLanguage(value) => {
+                self.target_lang = value;
+                self.consent = false;
+            }
+            DraftField::Profile(value) => self.profile = value,
+            DraftField::Privacy(value) => {
+                self.privacy = value;
+                self.consent = false;
+            }
+            DraftField::Scenario(value) => self.scenario = value,
+            DraftField::Minutes(value) => {
+                self.minutes = value;
+                self.consent = false;
+            }
+            DraftField::Budget(value) => {
+                self.budget = value;
+                self.consent = false;
+            }
+            DraftField::Consent(value) => self.consent = value,
+            DraftField::Title(_) | DraftField::Subtitle(_) => {}
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum Modal {
-    Import,
+    Import {
+        youtube_url: String,
+        probing: bool,
+        playlist: Option<YoutubePlaylist>,
+        selected_ids: Vec<String>,
+    },
+    Batch(BatchDraft),
     Help,
     Cancel,
+    Delete {
+        id: String,
+        title: String,
+    },
     Editor {
         segment: String,
         translation: text_editor::Content,
@@ -153,6 +266,9 @@ pub enum Change {
 #[derive(Debug, Clone)]
 pub enum Message {
     Boot(Reply<(Vec<Job>, Health)>),
+    UiLanguage(Language),
+    DefaultSourceLanguage(SourceLanguage),
+    DefaultTargetLanguage(Language),
     Go(Page),
     Open(String),
     Search(String),
@@ -164,6 +280,25 @@ pub enum Message {
     Jobs(Reply<Vec<Job>>),
     Import,
     PickMedia,
+    ImportedMany(Reply<Vec<Job>>),
+    YoutubeUrl(String),
+    ProbeYoutube,
+    YoutubeProbed(Reply<YoutubePlaylist>),
+    ToggleYoutubeItem(String),
+    ToggleAllYoutube,
+    StartYoutubeImport,
+    YoutubeItemImported(usize, usize, Box<Reply<Job>>),
+    OpenBatch,
+    ToggleBatchJob(String),
+    ToggleAllBatchJobs,
+    BatchField(DraftField),
+    BatchGlossary(text_editor::Action),
+    BatchAdvanced,
+    StartBatch,
+    BatchQueued(Reply<Vec<Job>>),
+    DequeueJob(String),
+    ClearQueue,
+    QueueCleared(Reply<usize>),
     Attach,
     Field(DraftField),
     GlossaryEdit(text_editor::Action),
@@ -173,6 +308,7 @@ pub enum Message {
     Start,
     Act(Action),
     Changed(Change, Box<Reply<Option<Job>>>),
+    JobUpdated(String, Box<Reply<Job>>),
     Select(String),
     Finding(String),
     Layer(Layer),
@@ -199,13 +335,19 @@ pub enum Message {
     Saved(Reply<bool>),
     Help,
     Cancel,
+    RequestDelete(String),
+    ConfirmDelete(String),
+    Deleted(String, Reply<()>),
     Close,
     Health,
     HealthLoaded(Health),
+    SetLiveProvider(bool),
+    ProviderChanged(Reply<Health>),
 }
 
 pub struct App {
     service: Option<Arc<Localizer>>,
+    pub prefs: Prefs,
     pub health: Option<Health>,
     pub jobs: Vec<Job>,
     pub page: Page,
@@ -224,11 +366,17 @@ pub struct App {
     pub size: Size,
     id: Option<window::Id>,
     pub busy: bool,
+    pub pending_job: Option<String>,
+    pub pulse: u64,
+    step_started_at: Option<Instant>,
     pub loading: bool,
     pub loading_player: bool,
     polling: bool,
     pub nav_open: bool,
     pub notice: Option<(String, bool)>,
+    yt_queue: VecDeque<(YoutubeItem, usize, usize)>,
+    pub yt_active: Option<(String, usize, usize)>,
+    yt_imported: usize,
 }
 
 fn result<T>(value: localizer_core::Result<T>) -> Reply<T> {
@@ -291,6 +439,14 @@ fn window_event(event: Event, _: event::Status, id: window::Id) -> Option<Messag
 }
 
 impl App {
+    pub fn tr<'a>(&self, message: &'a str) -> &'a str {
+        crate::i18n::text(self.prefs.ui_lang, message)
+    }
+
+    pub fn tr_args(&self, message: &str, values: &[&dyn std::fmt::Display]) -> String {
+        crate::i18n::interpolate(self.tr(message), values)
+    }
+
     pub fn boot() -> (Self, Task<Message>) {
         let service = BaseDirs::new()
             .ok_or("Không tìm thấy thư mục dữ liệu cục bộ.")
@@ -298,7 +454,7 @@ impl App {
                 Localizer::open(
                     dirs.data_local_dir().join("app.framewise.localizer"),
                     Box::<Ffmpeg>::default(),
-                    Box::<MockColab>::default(),
+                    Box::new(SwitchableProvider::detect()),
                 )
                 .map(Arc::new)
                 .map_err(|error| match error {
@@ -310,6 +466,9 @@ impl App {
             Ok(service) => (Some(service), None),
             Err(error) => (None, Some((error.into(), true))),
         };
+        let prefs = service
+            .as_ref()
+            .map_or_else(Prefs::default, |service| service.prefs());
         let task = service
             .clone()
             .map(|service| {
@@ -326,6 +485,7 @@ impl App {
             Self {
                 loading: service.is_some(),
                 service,
+                prefs,
                 notice,
                 health: None,
                 jobs: Vec::new(),
@@ -345,16 +505,27 @@ impl App {
                 size: Size::new(1440.0, 960.0),
                 id: None,
                 busy: false,
+                pending_job: None,
+                pulse: 0,
+                step_started_at: None,
                 loading_player: false,
                 polling: false,
                 nav_open: false,
+                yt_queue: VecDeque::new(),
+                yt_active: None,
+                yt_imported: 0,
             },
             task,
         )
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let ticker = if self.jobs.iter().any(|job| job.status == Status::Running)
+        let ticker = if self
+            .jobs
+            .iter()
+            .any(|job| matches!(job.status, Status::Running | Status::Queued))
+            || self.pending_job.is_some()
+            || self.yt_active.is_some()
             || self.player.as_ref().is_some_and(|player| !player.paused())
         {
             time::every(Duration::from_millis(350)).map(|_| Message::Tick)
@@ -366,6 +537,100 @@ impl App {
             keyboard::on_key_press(hotkey),
             ticker,
         ])
+    }
+
+    pub fn live_provider(&self) -> bool {
+        self.health
+            .as_ref()
+            .is_some_and(|health| health.live_provider)
+    }
+
+    pub fn running_job(&self) -> Option<&Job> {
+        self.jobs.iter().find(|job| job.status == Status::Running)
+    }
+
+    pub fn is_job_pending(&self, id: &str) -> bool {
+        self.pending_job.as_deref() == Some(id)
+    }
+
+    pub fn can_delete(&self, job: &Job) -> bool {
+        !self.is_job_pending(&job.id)
+            && job.status != Status::Running
+            && !matches!(job.cleanup, Cleanup::Active | Cleanup::Pending)
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|job| job.status == Status::Queued)
+            .count()
+    }
+
+    pub fn batch_eligible_jobs(&self) -> Vec<&Job> {
+        self.jobs
+            .iter()
+            .filter(|job| {
+                !self.is_job_pending(&job.id)
+                    && !matches!(
+                        job.status,
+                        Status::Running | Status::Review | Status::Completed | Status::Cancelling
+                    )
+                    && !matches!(job.cleanup, Cleanup::Active | Cleanup::Pending)
+            })
+            .collect()
+    }
+
+    fn import_modal() -> Modal {
+        Modal::Import {
+            youtube_url: String::new(),
+            probing: false,
+            playlist: None,
+            selected_ids: Vec::new(),
+        }
+    }
+
+    fn start_next_youtube_download(&mut self) -> Task<Message> {
+        let Some((item, idx, total)) = self.yt_queue.pop_front() else {
+            self.yt_active = None;
+            let count = self.yt_imported;
+            self.yt_imported = 0;
+            if count > 0 {
+                self.success(&self.tr_args("Đã tải và nhập xong {0} video từ YouTube. Bạn có thể bấm “Chạy hàng loạt” để xử lý nối tiếp.", &[&count]));
+            }
+            return Task::none();
+        };
+        let Some(service) = self.service.clone() else {
+            self.yt_active = None;
+            self.yt_queue.clear();
+            return Task::none();
+        };
+        self.yt_active = Some((item.title.clone(), idx, total));
+        background(
+            move || result(service.import_youtube_item(&item, total)),
+            move |reply| Message::YoutubeItemImported(idx, total, Box::new(reply)),
+        )
+    }
+
+    pub fn step_elapsed_secs(&self) -> u64 {
+        self.step_started_at
+            .map_or(0, |started| started.elapsed().as_secs())
+    }
+
+    pub fn progress_value(&self, job: &Job) -> f32 {
+        let total = STEPS.len() as f32;
+        let completed = job.completed_steps.min(STEPS.len()) as f32;
+        if job.status != Status::Running || job.completed_steps >= STEPS.len() {
+            return completed;
+        }
+        let secs = self.step_elapsed_secs() as f32;
+        let wave = ((self.pulse as f32 * 0.35).sin() + 1.0) * 0.03;
+        if self.is_job_pending(&job.id) {
+            let creep = 0.08 + 0.38 * (1.0 - (-secs / 25.0).exp());
+            (completed + creep + wave).min(total)
+        } else {
+            let sub = 0.06 + 0.80 * (1.0 - (-secs / 35.0).exp());
+            (completed + sub + wave).min(total - 0.05)
+        }
     }
 
     pub fn job(&self) -> Option<&Job> {
@@ -424,6 +689,17 @@ impl App {
         self.notice = Some((text, true));
     }
 
+    fn save_prefs(&mut self, prefs: Prefs) {
+        if let Some(service) = &self.service {
+            if let Err(error) = service.save_prefs(prefs) {
+                self.error(error.to_string());
+                return;
+            }
+        }
+        self.prefs = prefs;
+        self.notice = None;
+    }
+
     fn action(&mut self, action: Action) -> Task<Message> {
         if self.busy {
             return Task::none();
@@ -434,6 +710,58 @@ impl App {
         let Some((service, id)) = self.service.clone().zip(self.selected.clone()) else {
             return Task::none();
         };
+        if matches!(
+            action,
+            Action::Resume | Action::Pause | Action::Cancel | Action::Reconcile
+        ) {
+            if self.is_job_pending(&id) {
+                return Task::none();
+            }
+            if action == Action::Resume
+                && self.running_job().is_some_and(|running| running.id != id)
+            {
+                self.error(
+                    "Một tác vụ khác đang chạy nền. Hãy chờ hoàn tất hoặc tạm dừng tác vụ đó trước."
+                        .into(),
+                );
+                return Task::none();
+            }
+            let live = self.live_provider();
+            if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                match action {
+                    Action::Resume => {
+                        job.status = Status::Running;
+                        job.cleanup = Cleanup::Active;
+                        job.message = Some(
+                            if live {
+                                "Đang kết nối lại Google Colab GPU…"
+                            } else {
+                                "Đang tiếp tục phiên xử lý…"
+                            }
+                            .into(),
+                        );
+                        self.step_started_at = Some(Instant::now());
+                    }
+                    Action::Pause => {
+                        job.message = Some("Đang tạm dừng phiên xử lý…".into());
+                    }
+                    Action::Cancel => {
+                        job.message = Some("Đang dừng phiên xử lý…".into());
+                    }
+                    Action::Reconcile => {
+                        job.message = Some("Đang xác minh phiên đã dừng…".into());
+                    }
+                    _ => {}
+                }
+            }
+            self.pending_job = Some(id.clone());
+            self.notice = None;
+            let target = id.clone();
+            return background(
+                move || result(service.action(&id, action)),
+                move |reply| Message::JobUpdated(target.clone(), Box::new(reply)),
+            );
+        }
         self.busy = true;
         changed(Change::Action, move || {
             result(service.action(&id, action)).map(Some)
@@ -484,6 +812,22 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::UiLanguage(ui_lang) => self.save_prefs(Prefs {
+                ui_lang,
+                ..self.prefs
+            }),
+            Message::DefaultSourceLanguage(default_source_lang) => {
+                self.save_prefs(Prefs {
+                    default_source_lang,
+                    ..self.prefs
+                });
+            }
+            Message::DefaultTargetLanguage(default_target_lang) => {
+                self.save_prefs(Prefs {
+                    default_target_lang,
+                    ..self.prefs
+                });
+            }
             Message::Boot(reply) => {
                 self.loading = false;
                 match reply {
@@ -520,14 +864,16 @@ impl App {
             }
             Message::Import if !self.busy && self.modal.is_none() => {
                 self.notice = None;
-                self.modal = Some(Modal::Import);
+                self.modal = Some(Self::import_modal());
             }
             Message::Import => {}
             Message::Drop(path)
-                if !self.busy && matches!(self.modal, None | Some(Modal::Import)) =>
+                if !self.busy && matches!(self.modal, None | Some(Modal::Import { .. })) =>
             {
                 if let Some(service) = self.service.clone() {
-                    self.modal = Some(Modal::Import);
+                    if self.modal.is_none() {
+                        self.modal = Some(Self::import_modal());
+                    }
                     self.notice = None;
                     self.busy = true;
                     return changed(Change::Import, move || {
@@ -540,21 +886,316 @@ impl App {
                 if let Some(service) = self.service.clone() {
                     self.busy = true;
                     self.notice = None;
-                    return changed(Change::Import, move || {
-                        let picked = rfd::FileDialog::new()
-                            .add_filter(
-                                "Video / Audio",
-                                &[
-                                    "mp4", "mov", "mkv", "webm", "mp3", "wav", "flac", "m4a",
-                                    "aac", "ogg", "opus",
-                                ],
-                            )
-                            .pick_file();
-                        picked.map(|path| result(service.import(&path))).transpose()
-                    });
+                    return background(
+                        move || {
+                            let picked = rfd::FileDialog::new()
+                                .add_filter(
+                                    "Video / Audio",
+                                    &[
+                                        "mp4", "mov", "mkv", "webm", "mp3", "wav", "flac", "m4a",
+                                        "aac", "ogg", "opus",
+                                    ],
+                                )
+                                .pick_files();
+                            match picked {
+                                Some(paths) if !paths.is_empty() => {
+                                    result(service.import_many(&paths))
+                                }
+                                _ => Ok(Vec::new()),
+                            }
+                        },
+                        Message::ImportedMany,
+                    );
                 }
             }
             Message::PickMedia => {}
+            Message::ImportedMany(reply) => {
+                self.busy = false;
+                match reply {
+                    Ok(jobs) if jobs.is_empty() => {}
+                    Ok(jobs) => {
+                        let count = jobs.len();
+                        let first_id = jobs[0].id.clone();
+                        for job in jobs {
+                            self.put(job);
+                        }
+                        self.modal = None;
+                        if count == 1 {
+                            self.pick(first_id);
+                        } else {
+                            self.page = Page::Queue;
+                            self.success(&self.tr_args(
+                                "Đã nhập {0} video. Bấm “Chạy hàng loạt” để xử lý nối tiếp.",
+                                &[&count],
+                            ));
+                        }
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::YoutubeUrl(value) => {
+                if let Some(Modal::Import { youtube_url, .. }) = &mut self.modal {
+                    *youtube_url = value;
+                }
+            }
+            Message::ProbeYoutube => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let Some(Modal::Import {
+                    youtube_url,
+                    probing,
+                    ..
+                }) = &mut self.modal
+                else {
+                    return Task::none();
+                };
+                if *probing {
+                    return Task::none();
+                }
+                let url = youtube_url.trim().to_string();
+                if url.is_empty() {
+                    self.error("Hãy dán đường dẫn video hoặc danh sách phát YouTube.".into());
+                    return Task::none();
+                }
+                *probing = true;
+                self.notice = None;
+                return background(
+                    move || result(service.probe_youtube(&url)),
+                    Message::YoutubeProbed,
+                );
+            }
+            Message::YoutubeProbed(reply) => {
+                if let Some(Modal::Import {
+                    probing,
+                    playlist,
+                    selected_ids,
+                    ..
+                }) = &mut self.modal
+                {
+                    *probing = false;
+                    match reply {
+                        Ok(found) => {
+                            *selected_ids = found.entries.iter().map(|e| e.id.clone()).collect();
+                            *playlist = Some(found);
+                            self.notice = None;
+                        }
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
+            Message::ToggleYoutubeItem(id) => {
+                if let Some(Modal::Import { selected_ids, .. }) = &mut self.modal {
+                    if let Some(pos) = selected_ids.iter().position(|item| item == &id) {
+                        selected_ids.remove(pos);
+                    } else {
+                        selected_ids.push(id);
+                    }
+                }
+            }
+            Message::ToggleAllYoutube => {
+                if let Some(Modal::Import {
+                    playlist: Some(playlist),
+                    selected_ids,
+                    ..
+                }) = &mut self.modal
+                {
+                    if selected_ids.len() == playlist.entries.len() {
+                        selected_ids.clear();
+                    } else {
+                        *selected_ids = playlist.entries.iter().map(|e| e.id.clone()).collect();
+                    }
+                }
+            }
+            Message::StartYoutubeImport => {
+                let items: Vec<YoutubeItem> = match &self.modal {
+                    Some(Modal::Import {
+                        playlist: Some(playlist),
+                        selected_ids,
+                        ..
+                    }) => playlist
+                        .entries
+                        .iter()
+                        .filter(|entry| selected_ids.contains(&entry.id))
+                        .cloned()
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if items.is_empty() {
+                    self.error("Hãy chọn ít nhất 1 video từ danh sách YouTube.".into());
+                    return Task::none();
+                }
+                let already_total = self.yt_queue.len() + usize::from(self.yt_active.is_some());
+                let total = already_total + items.len();
+                for (offset, item) in items.into_iter().enumerate() {
+                    self.yt_queue
+                        .push_back((item, already_total + offset + 1, total));
+                }
+                self.modal = None;
+                self.notice = None;
+                if self.yt_active.is_none() {
+                    self.yt_imported = 0;
+                    return self.start_next_youtube_download();
+                }
+            }
+            Message::YoutubeItemImported(_idx, _total, reply) => {
+                match *reply {
+                    Ok(job) => {
+                        self.put(job);
+                        self.yt_imported += 1;
+                    }
+                    Err(error) => self.error(error),
+                }
+                return self.start_next_youtube_download();
+            }
+            Message::OpenBatch if !self.busy && self.modal.is_none() => {
+                let ids: Vec<String> = self
+                    .batch_eligible_jobs()
+                    .into_iter()
+                    .map(|job| job.id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    self.error(
+                        "Chưa có video nào ở trạng thái nháp / tạm dừng / lỗi để chạy hàng loạt."
+                            .into(),
+                    );
+                    return Task::none();
+                }
+                self.notice = None;
+                self.modal = Some(Modal::Batch(BatchDraft::new(ids, self.prefs)));
+            }
+            Message::OpenBatch => {}
+            Message::ToggleBatchJob(id) => {
+                if let Some(Modal::Batch(draft)) = &mut self.modal {
+                    if let Some(pos) = draft.selected_ids.iter().position(|item| item == &id) {
+                        draft.selected_ids.remove(pos);
+                    } else {
+                        draft.selected_ids.push(id);
+                    }
+                }
+            }
+            Message::ToggleAllBatchJobs => {
+                let eligible: Vec<String> = self
+                    .batch_eligible_jobs()
+                    .into_iter()
+                    .map(|job| job.id.clone())
+                    .collect();
+                if let Some(Modal::Batch(draft)) = &mut self.modal {
+                    if draft.selected_ids.len() == eligible.len() {
+                        draft.selected_ids.clear();
+                    } else {
+                        draft.selected_ids = eligible;
+                    }
+                }
+            }
+            Message::BatchField(field) => {
+                if let Some(Modal::Batch(draft)) = &mut self.modal {
+                    draft.set(field);
+                }
+            }
+            Message::BatchGlossary(action) => {
+                if let Some(Modal::Batch(draft)) = &mut self.modal {
+                    draft.glossary.perform(action);
+                }
+            }
+            Message::BatchAdvanced => {
+                if let Some(Modal::Batch(draft)) = &mut self.modal {
+                    draft.advanced = !draft.advanced;
+                }
+            }
+            Message::StartBatch if !self.busy => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let (ids, settings) = match &self.modal {
+                    Some(Modal::Batch(draft)) => match draft.validated() {
+                        Some(settings) => (draft.selected_ids.clone(), settings),
+                        None => {
+                            self.error(
+                                "Chọn ít nhất 1 video, kiểm tra giới hạn phút/CU và đánh dấu xác nhận."
+                                    .into(),
+                            );
+                            return Task::none();
+                        }
+                    },
+                    _ => return Task::none(),
+                };
+                self.busy = true;
+                self.notice = None;
+                return background(
+                    move || result(service.enqueue_batch(&ids, settings)),
+                    Message::BatchQueued,
+                );
+            }
+            Message::StartBatch => {}
+            Message::BatchQueued(reply) => {
+                self.busy = false;
+                match reply {
+                    Ok(queued) => {
+                        let count = queued.len();
+                        for job in queued {
+                            self.put(job);
+                        }
+                        self.modal = None;
+                        self.page = Page::Queue;
+                        self.success(&self.tr_args("Đã đưa {0} video vào hàng đợi batch — hệ thống đang tự chạy lần lượt trong nền.", &[&count]));
+                        if !self.polling && self.pending_job.is_none() {
+                            if let Some(service) = self.service.clone() {
+                                self.polling = true;
+                                return background(
+                                    move || {
+                                        result(service.advance())?;
+                                        result(service.list())
+                                    },
+                                    Message::Jobs,
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::DequeueJob(id) if !self.busy => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let target = id.clone();
+                return background(
+                    move || result(service.dequeue(&id)),
+                    move |reply| Message::JobUpdated(target.clone(), Box::new(reply)),
+                );
+            }
+            Message::DequeueJob(_) => {}
+            Message::ClearQueue if !self.busy => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                return background(move || result(service.clear_queue()), Message::QueueCleared);
+            }
+            Message::ClearQueue => {}
+            Message::QueueCleared(reply) => {
+                match reply {
+                    Ok(count) => {
+                        for job in &mut self.jobs {
+                            if job.status == Status::Queued {
+                                job.status = if job.completed_steps > 0 {
+                                    Status::Paused
+                                } else {
+                                    Status::Draft
+                                };
+                                job.message = None;
+                            }
+                        }
+                        if count > 0 {
+                            self.success(&self.tr_args(
+                                "Đã gỡ {0} video đang chờ khỏi hàng đợi batch.",
+                                &[&count],
+                            ));
+                        }
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
             Message::Attach => {
                 let Some((service, id)) = self.service.clone().zip(self.selected.clone()) else {
                     return Task::none();
@@ -592,7 +1233,7 @@ impl App {
                     draft.confirm = false;
                 }
             }
-            Message::Prepare | Message::Start => {
+            Message::Prepare => {
                 let Some((service, id)) = self.service.clone().zip(self.selected.clone()) else {
                     return Task::none();
                 };
@@ -600,24 +1241,58 @@ impl App {
                     self.error("Kiểm tra tên, giới hạn thời gian và ngân sách.".into());
                     return Task::none();
                 };
-                let preparing = matches!(message, Message::Prepare);
-                let operation = if preparing {
-                    Action::Prepare
-                } else {
-                    Action::Start
-                };
                 self.busy = true;
                 self.notice = None;
-                return changed(
-                    if preparing {
-                        Change::Prepare
-                    } else {
-                        Change::Action
-                    },
+                return changed(Change::Prepare, move || {
+                    result(service.settings(&id, settings))?;
+                    result(service.action(&id, Action::Prepare)).map(Some)
+                });
+            }
+            Message::Start => {
+                let Some((service, id)) = self.service.clone().zip(self.selected.clone()) else {
+                    return Task::none();
+                };
+                if self.is_job_pending(&id) {
+                    return Task::none();
+                }
+                if self.running_job().is_some_and(|running| running.id != id) {
+                    self.error(
+                        "Một tác vụ khác đang chạy nền. Hãy chờ hoàn tất hoặc tạm dừng tác vụ đó trước."
+                            .into(),
+                    );
+                    return Task::none();
+                }
+                let Some(settings) = self.draft.as_ref().and_then(Draft::validated) else {
+                    self.error("Kiểm tra tên, giới hạn thời gian và ngân sách.".into());
+                    return Task::none();
+                };
+                // Immediately transition to Running & leave self.busy = false so the user can keep navigating freely.
+                let live = self.live_provider();
+                if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                    job.settings = settings.clone();
+                    job.status = Status::Running;
+                    job.cleanup = Cleanup::Active;
+                    job.message = Some(
+                        if live {
+                            "Đang khởi tạo máy ảo Google Colab GPU… Bạn có thể thao tác tự do trong lúc chờ."
+                        } else {
+                            "Đang khởi tạo phiên mô phỏng…"
+                        }
+                        .into(),
+                    );
+                }
+                self.draft = None;
+                self.pending_job = Some(id.clone());
+                self.step_started_at = Some(Instant::now());
+                self.pulse = 0;
+                self.notice = None;
+                let target = id.clone();
+                return background(
                     move || {
                         result(service.settings(&id, settings))?;
-                        result(service.action(&id, operation)).map(Some)
+                        result(service.action(&id, Action::Start))
                     },
+                    move |reply| Message::JobUpdated(target.clone(), Box::new(reply)),
                 );
             }
             Message::Act(action) => return self.action(action),
@@ -659,6 +1334,34 @@ impl App {
                     Err(error) => self.error(error),
                 }
             }
+            Message::JobUpdated(id, reply) => {
+                if self.pending_job.as_deref() == Some(id.as_str()) {
+                    self.pending_job = None;
+                }
+                match *reply {
+                    Ok(job) => {
+                        let status = job.status;
+                        let same_job = self.selected.as_deref() == Some(job.id.as_str());
+                        let draft_settings =
+                            (same_job && status == Status::Draft).then(|| job.settings.clone());
+                        self.put(job);
+                        if status == Status::Running {
+                            self.step_started_at = Some(Instant::now());
+                        } else if self.running_job().is_none() {
+                            self.step_started_at = None;
+                        }
+                        if let Some(settings) = draft_settings {
+                            self.draft = Some(Draft::new(settings));
+                        }
+                    }
+                    Err(error) => {
+                        self.error(error);
+                        if let Some(service) = self.service.clone() {
+                            return background(move || result(service.list()), Message::Jobs);
+                        }
+                    }
+                }
+            }
             Message::Tick => {
                 if let Some(player) = self.player.as_ref() {
                     if let Some(event) = player.audio_event() {
@@ -672,7 +1375,21 @@ impl App {
                         self.position = player.position().unwrap_or(self.position);
                     }
                 }
-                if !self.polling && self.jobs.iter().any(|job| job.status == Status::Running) {
+                if self.pending_job.is_some()
+                    || self.jobs.iter().any(|job| job.status == Status::Running)
+                {
+                    self.pulse = self.pulse.wrapping_add(1);
+                    if self.step_started_at.is_none() {
+                        self.step_started_at = Some(Instant::now());
+                    }
+                }
+                if !self.polling
+                    && self.pending_job.is_none()
+                    && self
+                        .jobs
+                        .iter()
+                        .any(|job| matches!(job.status, Status::Running | Status::Queued))
+                {
                     if let Some(service) = self.service.clone() {
                         self.polling = true;
                         return background(
@@ -689,19 +1406,62 @@ impl App {
                 self.polling = false;
                 match reply {
                     Ok(jobs) => {
-                        let was_running =
+                        let was_selected_running =
                             self.job().is_some_and(|job| job.status == Status::Running);
+                        let mut finished_in_background: Option<String> = None;
+                        let mut step_advanced = false;
                         for job in jobs {
-                            if self
+                            if self.pending_job.as_deref() == Some(job.id.as_str()) {
+                                continue;
+                            }
+                            let previous = self
                                 .jobs
                                 .iter()
                                 .find(|current| current.id == job.id)
-                                .is_none_or(|current| job.updated_at >= current.updated_at)
-                            {
-                                self.put(job);
+                                .map(|current| {
+                                    (current.status, current.completed_steps, current.updated_at)
+                                });
+                            if let Some((prev_status, prev_steps, prev_updated)) = previous {
+                                if job.updated_at < prev_updated {
+                                    continue;
+                                }
+                                if prev_status == Status::Running
+                                    && job.status == Status::Running
+                                    && job.completed_steps > prev_steps
+                                {
+                                    step_advanced = true;
+                                }
+                                if prev_status == Status::Running
+                                    && job.status == Status::Review
+                                    && (self.page != Page::Detail
+                                        || self.selected.as_deref() != Some(job.id.as_str()))
+                                {
+                                    finished_in_background = Some(job.settings.title.clone());
+                                }
+                            }
+                            let revert_draft = self.selected.as_deref() == Some(job.id.as_str())
+                                && job.status == Status::Draft
+                                && self.draft.is_none();
+                            let draft_settings = revert_draft.then(|| job.settings.clone());
+                            self.put(job);
+                            if let Some(settings) = draft_settings {
+                                self.draft = Some(Draft::new(settings));
                             }
                         }
-                        if was_running && self.page == Page::Detail {
+                        if step_advanced {
+                            self.step_started_at = Some(Instant::now());
+                        } else if self.running_job().is_none() && self.pending_job.is_none() {
+                            self.step_started_at = None;
+                        }
+                        if let Some(title) = finished_in_background {
+                            self.success(
+                                &self.tr_args(
+                                    "Đã hoàn tất xử lý “{0}” — sẵn sàng rà soát.",
+                                    &[&title],
+                                ),
+                            );
+                        }
+                        if was_selected_running && self.page == Page::Detail {
                             if let Some(job) = self.job().filter(|job| job.status == Status::Review)
                             {
                                 self.pick(job.id.clone());
@@ -768,7 +1528,9 @@ impl App {
                             self.player = player.lock().ok().and_then(|mut player| player.take());
                             self.seek(self.position);
                         }
-                        Err(error) => self.error(format!("Không thể phát tệp nguồn. {error}")),
+                        Err(error) => self.error(
+                            self.tr_args("Không thể phát tệp nguồn. {0}", &[&self.tr(&error)]),
+                        ),
                     }
                 }
             }
@@ -785,7 +1547,7 @@ impl App {
             }
             Message::PlaybackError(error) => {
                 self.player = None;
-                self.error(format!("Lỗi trình phát. {error}"));
+                self.error(self.tr_args("Lỗi trình phát. {0}", &[&self.tr(&error)]));
             }
             Message::Seek(position) => self.seek(position),
             Message::Mute => {
@@ -920,6 +1682,68 @@ impl App {
                 self.notice = None;
                 self.modal = Some(Modal::Cancel);
             }
+            Message::RequestDelete(id) if !self.busy => {
+                let Some(job) = self.jobs.iter().find(|job| job.id == id) else {
+                    return Task::none();
+                };
+                if !self.can_delete(job) {
+                    self.error(
+                        "Hãy dừng và xác minh phiên Colab đã đóng trước khi xóa tác vụ này.".into(),
+                    );
+                    return Task::none();
+                }
+                self.notice = None;
+                self.modal = Some(Modal::Delete {
+                    id: job.id.clone(),
+                    title: job.settings.title.clone(),
+                });
+            }
+            Message::RequestDelete(_) => {}
+            Message::ConfirmDelete(id) if !self.busy => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.busy = true;
+                self.notice = None;
+                let target = id.clone();
+                return background(
+                    move || result(service.delete(&id)),
+                    move |reply| Message::Deleted(target.clone(), reply),
+                );
+            }
+            Message::ConfirmDelete(_) => {}
+            Message::Deleted(id, reply) => {
+                self.busy = false;
+                match reply {
+                    Ok(()) => {
+                        let title = self
+                            .jobs
+                            .iter()
+                            .find(|job| job.id == id)
+                            .map(|job| job.settings.title.clone());
+                        self.jobs.retain(|job| job.id != id);
+                        self.modal = None;
+                        if self.selected.as_deref() == Some(id.as_str()) {
+                            self.selected = None;
+                            self.draft = None;
+                            self.player = None;
+                            self.loading_player = false;
+                            self.segment = None;
+                            self.captions = false;
+                            self.fullscreen = false;
+                            if self.page == Page::Detail {
+                                self.page = Page::Projects;
+                            }
+                        }
+                        if let Some(title) = title {
+                            self.success(&self.tr_args("Đã xóa phiên “{0}”.", &[&title]));
+                        } else {
+                            self.success("Đã xóa phiên khỏi danh sách.");
+                        }
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
             Message::Close if !self.busy && self.modal.is_some() => {
                 self.modal = None;
                 self.notice = None;
@@ -935,6 +1759,35 @@ impl App {
                 }
             }
             Message::HealthLoaded(health) => self.health = Some(health),
+            Message::SetLiveProvider(live) if !self.busy && live != self.live_provider() => {
+                if let Some(service) = self.service.clone() {
+                    self.busy = true;
+                    self.notice = None;
+                    return background(
+                        move || result(service.set_live_provider(live)),
+                        Message::ProviderChanged,
+                    );
+                }
+            }
+            Message::SetLiveProvider(_) => {}
+            Message::ProviderChanged(reply) => {
+                self.busy = false;
+                match reply {
+                    Ok(health) => {
+                        if let Some(draft) = &mut self.draft {
+                            draft.settings.simulated_consent = false;
+                        }
+                        let message = if health.live_provider {
+                            "Đã chuyển sang Google Colab CLI (GPU thật)."
+                        } else {
+                            "Đã chuyển sang Colab mô phỏng (0 CU)."
+                        };
+                        self.health = Some(health);
+                        self.success(message);
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
         }
         Task::none()
     }
@@ -960,5 +1813,106 @@ mod tests {
         assert!(!settings.simulated_consent);
         draft.set(DraftField::Budget("NaN".into()));
         assert!(draft.validated().is_none());
+    }
+
+    #[test]
+    fn start_runs_in_background_without_locking_ui_navigation() {
+        let dir = std::env::temp_dir().join(format!(
+            "framewise-state-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let service = Arc::new(
+            Localizer::open(
+                dir.clone(),
+                Box::new(Ffmpeg::default()),
+                Box::new(localizer_core::provider::MockColab),
+            )
+            .unwrap(),
+        );
+        let mut job_a = demo::project();
+        job_a.id = "job-a".into();
+        job_a.status = Status::Draft;
+        job_a.completed_steps = 0;
+        let mut job_b = demo::project();
+        job_b.id = "job-b".into();
+        job_b.status = Status::Review;
+        let mut draft = Draft::new(job_a.settings.clone());
+        draft.confirm = true;
+        draft.set(DraftField::Consent(true));
+
+        let mut app = App {
+            service: Some(service),
+            prefs: Prefs::default(),
+            jobs: vec![job_a, job_b],
+            health: None,
+            loading: false,
+            notice: None,
+            page: Page::Detail,
+            selected: Some("job-a".into()),
+            search: String::new(),
+            review_search: String::new(),
+            draft: Some(draft),
+            layer: Layer::Translation,
+            segment: None,
+            resolved: false,
+            modal: None,
+            player: None,
+            position: 0,
+            captions: false,
+            fullscreen: false,
+            size: Size::new(1440.0, 960.0),
+            id: None,
+            busy: false,
+            pending_job: None,
+            pulse: 0,
+            step_started_at: None,
+            loading_player: false,
+            polling: false,
+            nav_open: false,
+            yt_queue: VecDeque::new(),
+            yt_active: None,
+            yt_imported: 0,
+        };
+
+        let _ = app.update(Message::Start);
+        assert!(!app.busy, "UI must remain interactive while Colab starts");
+        assert!(app.is_job_pending("job-a"));
+        let running = app
+            .running_job()
+            .expect("job-a should transition to Running");
+        assert_eq!(running.id, "job-a");
+        assert!(app.progress_value(running) > 0.0);
+
+        // User can freely switch pages and open another project while job-a starts in background.
+        let _ = app.update(Message::Go(Page::Projects));
+        assert_eq!(app.page, Page::Projects);
+        let _ = app.update(Message::Go(Page::Settings));
+        assert_eq!(app.page, Page::Settings);
+        let _ = app.update(Message::Open("job-b".into()));
+        assert_eq!(app.page, Page::Detail);
+        assert_eq!(app.selected.as_deref(), Some("job-b"));
+
+        let prev_pulse = app.pulse;
+        let _ = app.update(Message::Tick);
+        assert!(app.pulse > prev_pulse);
+
+        // RequestDelete is rejected on the running job, allowed on finished job-b.
+        let _ = app.update(Message::RequestDelete("job-a".into()));
+        assert!(app.modal.is_none());
+        let _ = app.update(Message::RequestDelete("job-b".into()));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Delete { id, .. }) if id == "job-b"
+        ));
+        let _ = app.update(Message::Deleted("job-b".into(), Ok(())));
+        assert!(app.modal.is_none());
+        assert_eq!(app.page, Page::Projects);
+        assert!(app.selected.is_none());
+        assert_eq!(app.jobs.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

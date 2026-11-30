@@ -1,8 +1,10 @@
+pub mod colab;
 pub mod demo;
 pub mod export;
 pub mod media;
 pub mod model;
 pub mod provider;
+pub mod youtube;
 
 use media::{read_subtitles, validate_media_path, MediaProcessor};
 use model::*;
@@ -12,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -38,6 +41,10 @@ struct Record {
     cues: Vec<(String, Vec<SubtitleCue>)>,
     recovered: bool,
     #[serde(default)]
+    starting: bool,
+    #[serde(default)]
+    queue_order: Option<u64>,
+    #[serde(default)]
     attempt: Option<String>,
     started: Option<u64>,
     elapsed: u64,
@@ -60,10 +67,19 @@ impl Record {
 
 pub struct Localizer {
     db: Mutex<Connection>,
+    advancing: AtomicBool,
     _instance: File,
     root: PathBuf,
     media: Box<dyn MediaProcessor>,
     provider: Box<dyn InferenceProvider>,
+}
+
+struct AdvanceGuard<'a>(&'a AtomicBool);
+
+impl Drop for AdvanceGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 fn now() -> u64 {
@@ -123,6 +139,7 @@ impl Localizer {
         }
         let service = Self {
             db: Mutex::new(db),
+            advancing: AtomicBool::new(false),
             _instance: instance,
             root,
             media,
@@ -152,6 +169,8 @@ impl Localizer {
             job: demo::project(),
             cues: Vec::new(),
             recovered: false,
+            starting: false,
+            queue_order: None,
             attempt: None,
             started: None,
             elapsed: 0,
@@ -167,6 +186,23 @@ impl Localizer {
         Ok(())
     }
 
+    pub fn prefs(&self) -> Prefs {
+        let path = self.root.join("prefs.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_prefs(&self, prefs: Prefs) -> Result<Prefs> {
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), &prefs)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.root.join("prefs.json"))
+            .map_err(|error| error.error)?;
+        Ok(prefs)
+    }
+
     pub fn health(&self) -> Health {
         let (ffmpeg, ffprobe) = self.media.available();
         Health {
@@ -174,7 +210,28 @@ impl Localizer {
             ffprobe,
             provider: self.provider.name().into(),
             mode: "desktop".into(),
+            colab_cli: self.provider.can_toggle_live() || self.provider.is_live(),
+            live_provider: self.provider.is_live(),
+            yt_dlp: youtube::find_yt_dlp().is_some(),
         }
+    }
+
+    pub fn set_live_provider(&self, live: bool) -> Result<Health> {
+        let db = self.connection()?;
+        if Self::records(&db)?.iter().any(|record| {
+            record.job.status == Status::Running
+                || matches!(record.job.cleanup, Cleanup::Active | Cleanup::Pending)
+        }) {
+            return Err(Error::Invalid(
+                "Hãy dừng và xác minh các tác vụ đang chạy trước khi đổi chế độ Colab.".into(),
+            ));
+        }
+        if !self.provider.set_live(live) {
+            return Err(Error::Unavailable(
+                "Không tìm thấy Colab CLI trên máy để bật chế độ GPU thật.",
+            ));
+        }
+        Ok(self.health())
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -214,6 +271,7 @@ impl Localizer {
         let db = self.connection()?;
         for mut record in Self::records(&db)? {
             if record.job.status == Status::Running {
+                record.starting = false;
                 record.job.status = Status::Interrupted;
                 record.job.cleanup = Cleanup::Pending;
                 record.elapsed += record
@@ -274,10 +332,14 @@ impl Localizer {
             .into_iter()
             .map(|(track, cues)| ((track.id.clone(), cues), track))
             .unzip();
+        let prefs = self.prefs();
+        let mut settings = Settings::for_media(&media);
+        settings.source_lang = prefs.default_source_lang;
+        settings.target_lang = prefs.default_target_lang;
         let record = Record {
             job: Job {
                 id: uuid::Uuid::new_v4().to_string(),
-                settings: Settings::for_media(&media),
+                settings,
                 media,
                 status: Status::Draft,
                 cleanup: Cleanup::Idle,
@@ -291,6 +353,8 @@ impl Localizer {
             },
             cues,
             recovered: false,
+            starting: false,
+            queue_order: None,
             attempt: None,
             started: None,
             elapsed: 0,
@@ -301,6 +365,162 @@ impl Localizer {
             params![record.job.id, source, serde_json::to_string(&record)?],
         )?;
         Ok(record.job)
+    }
+
+    pub fn import_many(&self, paths: &[PathBuf]) -> Result<Vec<Job>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut imported = Vec::with_capacity(paths.len());
+        let mut last_error = None;
+        for path in paths {
+            match self.import(path) {
+                Ok(job) => imported.push(job),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if imported.is_empty() {
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+        }
+        Ok(imported)
+    }
+
+    pub fn probe_youtube(&self, url: &str) -> Result<youtube::YoutubePlaylist> {
+        youtube::probe_playlist(url)
+    }
+
+    pub fn import_youtube_item(
+        &self,
+        item: &youtube::YoutubeItem,
+        playlist_size: usize,
+    ) -> Result<Job> {
+        let downloads_dir = self.root.join("downloads");
+        let path = youtube::download_video(item, &downloads_dir)?;
+        let job = self.import(&path)?;
+        let mut settings = job.settings.clone();
+        let clean_title = if playlist_size > 1 {
+            format!("{:02} · {}", item.index, item.title)
+        } else {
+            item.title.clone()
+        };
+        settings.title = clean_title.chars().take(120).collect();
+        self.settings(&job.id, settings)
+    }
+
+    pub fn enqueue_batch(&self, ids: &[String], batch: BatchSettings) -> Result<Vec<Job>> {
+        if ids.is_empty() {
+            return Err(Error::Invalid(
+                "Hãy chọn ít nhất 1 video để đưa vào hàng đợi batch.".into(),
+            ));
+        }
+        if !batch.simulated_consent {
+            return Err(Error::Invalid(
+                "Hãy xác nhận đồng ý trước khi chạy hàng loạt.".into(),
+            ));
+        }
+        if matches!(batch.profile, Profile::LocalOnly)
+            || matches!(batch.privacy, Privacy::Restricted)
+        {
+            return Err(Error::Unavailable(
+                "Luồng chỉ chạy local chưa khả dụng cho profile hoặc dữ liệu hạn chế.",
+            ));
+        }
+        if batch.glossary.chars().count() > 4000
+            || !(1..=180).contains(&batch.max_minutes)
+            || !(0.0..=100.0).contains(&batch.max_cu)
+        {
+            return Err(Error::Invalid(
+                "Kiểm tra giới hạn thời gian, ngân sách CU và từ điển dùng chung.".into(),
+            ));
+        }
+        let db = self.connection()?;
+        let mut next_order = Self::records(&db)?
+            .into_iter()
+            .filter_map(|record| record.queue_order)
+            .max()
+            .unwrap_or(0);
+        let mut queued = Vec::new();
+        for id in ids {
+            let Ok((_, mut record)) = Self::load(&db, id) else {
+                continue;
+            };
+            if matches!(
+                record.job.status,
+                Status::Running | Status::Review | Status::Completed | Status::Cancelling
+            ) || matches!(record.job.cleanup, Cleanup::Active | Cleanup::Pending)
+            {
+                continue;
+            }
+            next_order += 1;
+            record.job.settings.domain = batch.domain.clone();
+            record.job.settings.audience = batch.audience.clone();
+            if record.job.settings.source_lang != batch.source_lang
+                || record.job.settings.target_lang != batch.target_lang
+            {
+                record.job.completed_steps = 0;
+                record.recovered = false;
+            }
+            record.job.settings.source_lang = batch.source_lang;
+            record.job.settings.target_lang = batch.target_lang;
+            record.job.settings.profile = batch.profile;
+            record.job.settings.privacy = batch.privacy;
+            record.job.settings.max_minutes = batch.max_minutes;
+            record.job.settings.max_cu = batch.max_cu;
+            record.job.settings.glossary = batch.glossary.clone();
+            record.job.settings.simulated_consent = true;
+            record.job.settings.scenario = batch.scenario;
+            record.job.status = Status::Queued;
+            record.job.message = Some("Đang chờ lượt trong hàng đợi batch…".into());
+            record.queue_order = Some(next_order);
+            Self::save(&db, &mut record)?;
+            queued.push(record.job);
+        }
+        if queued.is_empty() {
+            return Err(Error::Invalid(
+                "Không có video nào đủ điều kiện để đưa vào hàng đợi batch.".into(),
+            ));
+        }
+        Ok(queued)
+    }
+
+    pub fn dequeue(&self, id: &str) -> Result<Job> {
+        let db = self.connection()?;
+        let (_, mut record) = Self::load(&db, id)?;
+        if record.job.status != Status::Queued {
+            return Err(Error::Invalid(
+                "Tác vụ này không nằm trong hàng đợi chờ.".into(),
+            ));
+        }
+        record.queue_order = None;
+        record.job.status = if record.job.completed_steps > 0 {
+            Status::Paused
+        } else {
+            Status::Draft
+        };
+        record.job.message = None;
+        Self::save(&db, &mut record)?;
+        Ok(record.job)
+    }
+
+    pub fn clear_queue(&self) -> Result<usize> {
+        let db = self.connection()?;
+        let mut count = 0usize;
+        for mut record in Self::records(&db)? {
+            if record.job.status == Status::Queued {
+                record.queue_order = None;
+                record.job.status = if record.job.completed_steps > 0 {
+                    Status::Paused
+                } else {
+                    Status::Draft
+                };
+                record.job.message = None;
+                Self::save(&db, &mut record)?;
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub fn attach_subtitles(&self, id: &str, path: &Path) -> Result<Job> {
@@ -365,7 +585,9 @@ impl Localizer {
         if record.job.prepared {
             return Ok(record.job);
         }
-        if record.job.status != Status::Draft {
+        if !matches!(record.job.status, Status::Draft | Status::Queued)
+            && !(record.job.status == Status::Running && record.starting)
+        {
             return Err(Error::Invalid("Tác vụ không ở bước chuẩn bị.".into()));
         }
         Self::check_source(&source, &record)?;
@@ -432,10 +654,14 @@ impl Localizer {
         Ok(path)
     }
 
-    fn stop_runtime(&self, record: &Record) -> Cleanup {
-        if record
-            .run_id()
-            .and_then(|run| self.provider.stop(run))
+    fn stop_run(&self, job_id: &str, attempt_id: &str, scenario: Scenario) -> Cleanup {
+        if self
+            .provider
+            .stop(RunId {
+                job_id,
+                attempt_id,
+                scenario,
+            })
             .unwrap_or(false)
         {
             Cleanup::Stopped
@@ -484,51 +710,198 @@ impl Localizer {
         if action == Action::Prepare {
             return self.prepare(id);
         }
-        let db = self.connection()?;
-        let (_, mut record) = Self::load(&db, id)?;
-        let status = record.job.status;
-        match action {
-            Action::Start | Action::Resume
-                if (action == Action::Start && status == Status::Draft)
-                    || (action == Action::Resume
-                        && matches!(status, Status::Paused | Status::Interrupted)
-                        && record.job.cleanup != Cleanup::Pending) =>
-            {
-                Self::can_run(&db, &record)?;
-                self.audio_artifact(&db, id)?;
-                record.attempt = Some(uuid::Uuid::new_v4().to_string());
-                record.job.status = Status::Running;
-                record.job.cleanup = Cleanup::Active;
-                record.job.message = None;
-                record.started = Some(now());
-                Self::save(&db, &mut record)?;
-                if self.provider.start(record.run_id()?).is_err() {
+
+        enum PendingOp {
+            Start {
+                attempt_id: String,
+                scenario: Scenario,
+            },
+            Pause {
+                attempt_id: Option<String>,
+                scenario: Scenario,
+            },
+            Cancel {
+                attempt_id: Option<String>,
+                scenario: Scenario,
+                was_active: bool,
+                was_pending: bool,
+            },
+            Reconcile {
+                attempt_id: String,
+                scenario: Scenario,
+            },
+        }
+
+        let pending = {
+            let db = self.connection()?;
+            let (_, mut record) = Self::load(&db, id)?;
+            let status = record.job.status;
+            match action {
+                Action::Start | Action::Resume
+                    if (action == Action::Start && status == Status::Draft)
+                        || (action == Action::Resume
+                            && matches!(status, Status::Paused | Status::Interrupted)
+                            && record.job.cleanup != Cleanup::Pending) =>
+                {
+                    Self::can_run(&db, &record)?;
+                    self.audio_artifact(&db, id)?;
+                    let attempt_id = uuid::Uuid::new_v4().to_string();
+                    let scenario = record.job.settings.scenario;
+                    record.attempt = Some(attempt_id.clone());
+                    record.starting = true;
+                    record.job.status = Status::Running;
+                    record.job.cleanup = Cleanup::Active;
+                    record.job.message = self
+                        .provider
+                        .is_live()
+                        .then(|| "Đang kết nối phiên Google Colab GPU…".into());
+                    record.started = Some(now());
+                    Self::save(&db, &mut record)?;
+                    PendingOp::Start {
+                        attempt_id,
+                        scenario,
+                    }
+                }
+                Action::Pause if status == Status::Running => {
                     Self::take_elapsed(&mut record);
-                    record.job.status = Status::Failed;
+                    record.starting = false;
+                    record.job.status = Status::Paused;
                     record.job.cleanup = Cleanup::Pending;
-                    record.job.message = Some(
-                        "Không thể bắt đầu phiên. Hãy xác minh phiên trước khi thử lại.".into(),
-                    );
+                    record.job.message = Some("Đang tạm dừng phiên xử lý…".into());
+                    let attempt_id = record.attempt.clone();
+                    let scenario = record.job.settings.scenario;
+                    Self::save(&db, &mut record)?;
+                    PendingOp::Pause {
+                        attempt_id,
+                        scenario,
+                    }
+                }
+                Action::Cancel
+                    if matches!(
+                        status,
+                        Status::Draft | Status::Running | Status::Paused | Status::Interrupted
+                    ) =>
+                {
+                    Self::take_elapsed(&mut record);
+                    record.starting = false;
+                    let was_active = record.job.cleanup == Cleanup::Active;
+                    let was_pending = record.job.cleanup == Cleanup::Pending;
+                    let attempt_id = record.attempt.clone();
+                    let scenario = record.job.settings.scenario;
+                    if !was_active && !was_pending {
+                        record.job.status = Status::Cancelled;
+                        record.job.cleanup = Cleanup::Stopped;
+                        record.job.message = Some("Tác vụ đã dừng.".into());
+                        Self::save(&db, &mut record)?;
+                        return Ok(record.job);
+                    }
+                    record.job.status = Status::Cancelling;
+                    record.job.cleanup = Cleanup::Pending;
+                    record.job.message = Some("Đang xác minh Colab đã dừng.".into());
+                    Self::save(&db, &mut record)?;
+                    PendingOp::Cancel {
+                        attempt_id,
+                        scenario,
+                        was_active,
+                        was_pending,
+                    }
+                }
+                Action::Reconcile if record.job.cleanup == Cleanup::Pending => {
+                    let run = record.run_id()?;
+                    PendingOp::Reconcile {
+                        attempt_id: run.attempt_id.to_string(),
+                        scenario: run.scenario,
+                    }
+                }
+                Action::Approve
+                    if status == Status::Review && export::count_warnings(&record.job) == 0 =>
+                {
+                    record.job.status = Status::Completed;
+                    Self::save(&db, &mut record)?;
+                    return Ok(record.job);
+                }
+                _ => {
+                    return Err(Error::Invalid(
+                        "Hành động chưa khả dụng ở trạng thái này.".into(),
+                    ))
                 }
             }
-            Action::Pause if status == Status::Running => {
-                Self::take_elapsed(&mut record);
-                record.job.status = Status::Paused;
-                record.job.cleanup = self.stop_runtime(&record);
-                record.job.message = Some("Tiến độ đã lưu trên máy.".into());
-            }
-            Action::Cancel
-                if matches!(
-                    status,
-                    Status::Draft | Status::Running | Status::Paused | Status::Interrupted
-                ) =>
-            {
-                Self::take_elapsed(&mut record);
-                let confirmed = match record.job.cleanup {
-                    Cleanup::Pending => false,
-                    Cleanup::Active => self.stop_runtime(&record) == Cleanup::Stopped,
-                    _ => true,
+        };
+
+        // Run slow provider I/O without holding the SQLite mutex so the UI stays fully responsive.
+        match pending {
+            PendingOp::Start {
+                attempt_id,
+                scenario,
+            } => {
+                let start_result = self.provider.start(RunId {
+                    job_id: id,
+                    attempt_id: &attempt_id,
+                    scenario,
+                });
+                let cancelled_in_flight = {
+                    let db = self.connection()?;
+                    let (_, mut record) = Self::load(&db, id)?;
+                    if record.job.status != Status::Running
+                        || record.attempt.as_deref() != Some(attempt_id.as_str())
+                    {
+                        true
+                    } else {
+                        record.starting = false;
+                        if start_result.is_ok() {
+                            record.job.message = None;
+                        } else {
+                            Self::take_elapsed(&mut record);
+                            record.job.status = Status::Failed;
+                            record.job.cleanup = Cleanup::Pending;
+                            record.job.message = Some(
+                                "Không thể bắt đầu phiên. Hãy xác minh phiên trước khi thử lại."
+                                    .into(),
+                            );
+                        }
+                        Self::save(&db, &mut record)?;
+                        return Ok(record.job);
+                    }
                 };
+                if cancelled_in_flight && start_result.is_ok() {
+                    let _ = self.stop_run(id, &attempt_id, scenario);
+                }
+                self.get(id)
+            }
+            PendingOp::Pause {
+                attempt_id,
+                scenario,
+            } => {
+                let cleanup = attempt_id
+                    .as_deref()
+                    .map(|attempt| self.stop_run(id, attempt, scenario))
+                    .unwrap_or(Cleanup::Pending);
+                let db = self.connection()?;
+                let (_, mut record) = Self::load(&db, id)?;
+                if record.job.status == Status::Paused {
+                    record.job.cleanup = cleanup;
+                    record.job.message = Some("Tiến độ đã lưu trên máy.".into());
+                    Self::save(&db, &mut record)?;
+                }
+                Ok(record.job)
+            }
+            PendingOp::Cancel {
+                attempt_id,
+                scenario,
+                was_active,
+                was_pending,
+            } => {
+                let confirmed = if was_pending {
+                    false
+                } else if was_active {
+                    attempt_id.as_deref().is_some_and(|attempt| {
+                        self.stop_run(id, attempt, scenario) == Cleanup::Stopped
+                    })
+                } else {
+                    true
+                };
+                let db = self.connection()?;
+                let (_, mut record) = Self::load(&db, id)?;
                 record.job.status = if confirmed {
                     Status::Cancelled
                 } else {
@@ -547,65 +920,153 @@ impl Localizer {
                     }
                     .into(),
                 );
+                Self::save(&db, &mut record)?;
+                Ok(record.job)
             }
-            Action::Reconcile if record.job.cleanup == Cleanup::Pending => {
-                if self.provider.reconcile(record.run_id()?)? {
+            PendingOp::Reconcile {
+                attempt_id,
+                scenario,
+            } => {
+                let confirmed = self.provider.reconcile(RunId {
+                    job_id: id,
+                    attempt_id: &attempt_id,
+                    scenario,
+                })?;
+                let db = self.connection()?;
+                let (_, mut record) = Self::load(&db, id)?;
+                if confirmed && record.job.cleanup == Cleanup::Pending {
                     record.job.cleanup = Cleanup::Stopped;
-                    record.job.message = Some("Đã xác nhận phiên mô phỏng đã dừng.".into());
-                    if status == Status::Cancelling {
+                    record.job.message = Some("Đã xác nhận phiên đã dừng.".into());
+                    if record.job.status == Status::Cancelling {
                         record.job.status = Status::Cancelled;
                     }
+                    Self::save(&db, &mut record)?;
                 }
-            }
-            Action::Approve
-                if status == Status::Review && export::count_warnings(&record.job) == 0 =>
-            {
-                record.job.status = Status::Completed;
-            }
-            _ => {
-                return Err(Error::Invalid(
-                    "Hành động chưa khả dụng ở trạng thái này.".into(),
-                ))
+                Ok(record.job)
             }
         }
-        Self::save(&db, &mut record)?;
-        Ok(record.job)
     }
 
     pub fn advance(&self) -> Result<()> {
-        let db = self.connection()?;
-        for mut record in Self::records(&db)? {
-            if record.job.status != Status::Running
-                || now().saturating_sub(record.job.updated_at) < 1450
-            {
-                continue;
-            }
-            let elapsed = record.elapsed
-                + now().saturating_sub(record.started.unwrap_or(record.job.updated_at));
-            if elapsed >= u64::from(record.job.settings.max_minutes) * 60_000 {
-                Self::take_elapsed(&mut record);
-                record.job.status = Status::Paused;
-                record.job.cleanup = self.stop_runtime(&record);
-                record.job.message = Some("Đã đạt giới hạn thời gian. Checkpoint đã lưu.".into());
-                Self::save(&db, &mut record)?;
-                continue;
-            }
-            let source = record
-                .cues
-                .iter()
-                .find(|(key, _)| Some(key) == record.job.settings.subtitle_id.as_ref())
-                .map(|(_, cues)| cues.as_slice())
-                .unwrap_or_default();
-            let outcome = self.audio_artifact(&db, &record.job.id).and_then(|audio| {
-                self.provider.next_batch(BatchRequest {
-                    run: record.run_id()?,
-                    audio_artifact: &audio,
+        if self
+            .advancing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let _guard = AdvanceGuard(&self.advancing);
+
+        struct Candidate {
+            job_id: String,
+            attempt_id: Option<String>,
+            scenario: Scenario,
+            expired: bool,
+            audio: Result<PathBuf>,
+            checkpoint: usize,
+            duration_ms: u64,
+            settings: Settings,
+            source: Vec<SubtitleCue>,
+            recovered: bool,
+        }
+
+        let candidates: Vec<Candidate> = {
+            let db = self.connection()?;
+            let mut list = Vec::new();
+            for record in Self::records(&db)? {
+                if record.job.status != Status::Running
+                    || record.starting
+                    || now().saturating_sub(record.job.updated_at) < 1450
+                {
+                    continue;
+                }
+                let elapsed = record.elapsed
+                    + now().saturating_sub(record.started.unwrap_or(record.job.updated_at));
+                let expired = elapsed >= u64::from(record.job.settings.max_minutes) * 60_000;
+                let source = record
+                    .cues
+                    .iter()
+                    .find(|(key, _)| Some(key) == record.job.settings.subtitle_id.as_ref())
+                    .map(|(_, cues)| cues.clone())
+                    .unwrap_or_default();
+                let audio = if expired {
+                    Ok(PathBuf::new())
+                } else {
+                    self.audio_artifact(&db, &record.job.id)
+                };
+                list.push(Candidate {
+                    job_id: record.job.id,
+                    attempt_id: record.attempt,
+                    scenario: record.job.settings.scenario,
+                    expired,
+                    audio,
                     checkpoint: record.job.completed_steps,
                     duration_ms: record.job.media.duration_ms,
+                    settings: record.job.settings,
                     source,
                     recovered: record.recovered,
-                })
-            });
+                });
+            }
+            list
+        };
+
+        for candidate in candidates {
+            if candidate.expired {
+                let cleanup = candidate
+                    .attempt_id
+                    .as_deref()
+                    .map(|attempt| self.stop_run(&candidate.job_id, attempt, candidate.scenario))
+                    .unwrap_or(Cleanup::Pending);
+                let db = self.connection()?;
+                let (_, mut record) = Self::load(&db, &candidate.job_id)?;
+                if record.job.status == Status::Running && record.attempt == candidate.attempt_id {
+                    Self::take_elapsed(&mut record);
+                    record.job.status = Status::Paused;
+                    record.job.cleanup = cleanup;
+                    record.job.message =
+                        Some("Đã đạt giới hạn thời gian. Checkpoint đã lưu.".into());
+                    Self::save(&db, &mut record)?;
+                }
+                continue;
+            }
+
+            let outcome = match (&candidate.audio, candidate.attempt_id.as_deref()) {
+                (Ok(audio), Some(attempt_id)) => self.provider.next_batch(BatchRequest {
+                    run: RunId {
+                        job_id: &candidate.job_id,
+                        attempt_id,
+                        scenario: candidate.scenario,
+                    },
+                    audio_artifact: audio,
+                    checkpoint: candidate.checkpoint,
+                    duration_ms: candidate.duration_ms,
+                    settings: &candidate.settings,
+                    source: &candidate.source,
+                    recovered: candidate.recovered,
+                }),
+                (Err(error), _) => Err(Error::Invalid(error.to_string())),
+                (_, None) => Err(Error::Unavailable("Không tìm thấy mã phiên của tác vụ.")),
+            };
+
+            let review_cleanup = if matches!(outcome, Ok(Batch::Review { .. })) {
+                Some(
+                    candidate
+                        .attempt_id
+                        .as_deref()
+                        .map(|attempt| {
+                            self.stop_run(&candidate.job_id, attempt, candidate.scenario)
+                        })
+                        .unwrap_or(Cleanup::Pending),
+                )
+            } else {
+                None
+            };
+
+            let db = self.connection()?;
+            let (_, mut record) = Self::load(&db, &candidate.job_id)?;
+            if record.job.status != Status::Running || record.attempt != candidate.attempt_id {
+                continue;
+            }
             match outcome {
                 Ok(Batch::Checkpoint) => record.job.completed_steps += 1,
                 Ok(Batch::Disconnected { stopped }) => {
@@ -632,7 +1093,7 @@ impl Localizer {
                     record.job.segments = segments;
                     record.job.findings = findings;
                     record.job.status = Status::Review;
-                    record.job.cleanup = self.stop_runtime(&record);
+                    record.job.cleanup = review_cleanup.unwrap_or(Cleanup::Pending);
                 }
                 Err(_) => {
                     Self::take_elapsed(&mut record);
@@ -643,6 +1104,116 @@ impl Localizer {
                 }
             }
             Self::save(&db, &mut record)?;
+        }
+
+        self.start_next_queued()?;
+        Ok(())
+    }
+
+    fn start_next_queued(&self) -> Result<()> {
+        struct NextQueued {
+            job_id: String,
+            attempt_id: String,
+            scenario: Scenario,
+            needs_prepare: bool,
+        }
+
+        let next: Option<NextQueued> = {
+            let db = self.connection()?;
+            let records = Self::records(&db)?;
+            let busy = records.iter().any(|record| {
+                record.job.status == Status::Running
+                    || record.starting
+                    || matches!(record.job.cleanup, Cleanup::Active | Cleanup::Pending)
+            });
+            if busy {
+                None
+            } else {
+                let mut queued: Vec<Record> = records
+                    .into_iter()
+                    .filter(|record| record.job.status == Status::Queued)
+                    .collect();
+                queued.sort_by_key(|record| {
+                    (
+                        record.queue_order.unwrap_or(u64::MAX),
+                        record.job.updated_at,
+                    )
+                });
+                if let Some(mut record) = queued.into_iter().next() {
+                    let attempt_id = uuid::Uuid::new_v4().to_string();
+                    let scenario = record.job.settings.scenario;
+                    let needs_prepare = !record.job.prepared;
+                    record.starting = true;
+                    record.queue_order = None;
+                    record.attempt = Some(attempt_id.clone());
+                    record.job.status = Status::Running;
+                    record.job.cleanup = Cleanup::Active;
+                    record.job.message = Some(
+                        if self.provider.is_live() {
+                            "Đang trích âm thanh & khởi tạo Google Colab GPU cho video trong batch…"
+                        } else {
+                            "Đang khởi chạy video tiếp theo trong hàng đợi batch…"
+                        }
+                        .into(),
+                    );
+                    Self::save(&db, &mut record)?;
+                    Some(NextQueued {
+                        job_id: record.job.id,
+                        attempt_id,
+                        scenario,
+                        needs_prepare,
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some(next) = next else {
+            return Ok(());
+        };
+
+        let prepare_result = if next.needs_prepare {
+            self.prepare(&next.job_id).map(|_| ())
+        } else {
+            Ok(())
+        };
+
+        let start_result = prepare_result.and_then(|()| {
+            self.provider.start(RunId {
+                job_id: &next.job_id,
+                attempt_id: &next.attempt_id,
+                scenario: next.scenario,
+            })
+        });
+
+        let db = self.connection()?;
+        let (_, mut record) = Self::load(&db, &next.job_id)?;
+        record.starting = false;
+        if record.job.status != Status::Running
+            || record.attempt.as_deref() != Some(next.attempt_id.as_str())
+        {
+            Self::save(&db, &mut record)?;
+            if start_result.is_ok() {
+                drop(db);
+                let _ = self.stop_run(&next.job_id, &next.attempt_id, next.scenario);
+            }
+            return Ok(());
+        }
+        match start_result {
+            Ok(()) => {
+                record.started = Some(now());
+                record.job.message = None;
+                Self::save(&db, &mut record)?;
+            }
+            Err(error) => {
+                record.attempt = None;
+                record.started = None;
+                record.job.status = Status::Failed;
+                record.job.cleanup = Cleanup::Idle;
+                record.job.message = Some(format!("Không thể khởi chạy trong batch: {error}"));
+                Self::save(&db, &mut record)?;
+            }
         }
         Ok(())
     }
@@ -701,6 +1272,49 @@ impl Localizer {
                 error.error.into()
             }
         })?;
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let mut db = self.connection()?;
+        let (_, record) = Self::load(&db, id)?;
+        if record.job.status == Status::Running || record.starting {
+            return Err(Error::Invalid(
+                "Hãy tạm dừng hoặc hủy tác vụ đang chạy trước khi xóa.".into(),
+            ));
+        }
+        if matches!(record.job.cleanup, Cleanup::Active | Cleanup::Pending) {
+            return Err(Error::Invalid(
+                "Hãy xác minh phiên Colab đã dừng trước khi xóa để tránh tốn CU ngoài ý muốn."
+                    .into(),
+            ));
+        }
+        let tx = db.transaction()?;
+        let digests: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT digest FROM job_artifacts WHERE job_id = ?1")?;
+            let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        tx.execute("DELETE FROM jobs WHERE id = ?1", [id])?;
+        let mut orphaned = Vec::new();
+        for digest in digests {
+            let referenced: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM job_artifacts WHERE digest = ?1)",
+                [&digest],
+                |row| row.get(0),
+            )?;
+            if !referenced {
+                tx.execute("DELETE FROM artifacts WHERE digest = ?1", [&digest])?;
+                orphaned.push(digest);
+            }
+        }
+        tx.commit()?;
+        drop(db);
+        for digest in orphaned {
+            if blake3::Hash::from_hex(&digest).is_ok() {
+                let _ = fs::remove_file(self.root.join("objects").join(digest));
+            }
+        }
         Ok(())
     }
 }

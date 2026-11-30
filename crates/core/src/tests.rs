@@ -41,6 +41,29 @@ fn draft(root: &Path, service: &Localizer) -> Job {
     service.import(&media).unwrap()
 }
 
+#[test]
+fn language_preferences_persist_and_apply_to_new_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = open(dir.path());
+    let original = draft(dir.path(), &service);
+    let prefs = Prefs {
+        ui_lang: Language::Kr,
+        default_source_lang: SourceLanguage::Fr,
+        default_target_lang: Language::Br,
+    };
+    service.save_prefs(prefs).unwrap();
+    drop(service);
+
+    let service = open(dir.path());
+    assert_eq!(service.prefs(), prefs);
+    let new = draft(dir.path(), &service);
+    assert_eq!(new.settings.source_lang, SourceLanguage::Fr);
+    assert_eq!(new.settings.target_lang, Language::Br);
+    let original = service.get(&original.id).unwrap();
+    assert_eq!(original.settings.source_lang, SourceLanguage::Auto);
+    assert_eq!(original.settings.target_lang, Language::Vi);
+}
+
 fn prepare(service: &Localizer, job: Job, scenario: Scenario) -> Job {
     let mut settings = job.settings;
     settings.scenario = scenario;
@@ -250,4 +273,267 @@ fn demo_is_playable_and_preserves_manual_edits_after_restart() {
         jobs[0].segments[2].edited_translation.as_deref(),
         Some("Lực hướng tâm")
     );
+}
+
+#[test]
+fn switchable_provider_toggles_only_when_idle_and_colab_available() {
+    use crate::colab::{ColabCli, ColabConfig, SwitchableProvider};
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider =
+        SwitchableProvider::with_colab(Some(ColabCli::new(ColabConfig::default())), false);
+    let service = Localizer::open(
+        dir.path().join("local"),
+        Box::new(FakeMedia),
+        Box::new(provider),
+    )
+    .unwrap();
+
+    let h0 = service.health();
+    assert!(h0.colab_cli);
+    assert!(!h0.live_provider);
+    assert_eq!(h0.provider, "Colab mô phỏng");
+
+    let h1 = service.set_live_provider(true).unwrap();
+    assert!(h1.live_provider);
+    assert_eq!(h1.provider, "Google Colab CLI");
+
+    let h2 = service.set_live_provider(false).unwrap();
+    assert!(!h2.live_provider);
+
+    // Switching must be blocked while a job is running.
+    let job = prepare(&service, draft(dir.path(), &service), Scenario::Normal);
+    service.action(&job.id, Action::Start).unwrap();
+    assert!(service.set_live_provider(true).is_err());
+
+    // After cancelling cleanly, switching works again.
+    service.action(&job.id, Action::Cancel).unwrap();
+    assert!(service.set_live_provider(true).unwrap().live_provider);
+}
+
+#[test]
+fn db_remains_responsive_while_provider_is_running() {
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    struct BlockingProvider {
+        entered: mpsc::Sender<&'static str>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl InferenceProvider for BlockingProvider {
+        fn name(&self) -> &'static str {
+            "Blocking Provider"
+        }
+
+        fn is_live(&self) -> bool {
+            true
+        }
+
+        fn start(&self, _: RunId<'_>) -> Result<()> {
+            let _ = self.entered.send("start");
+            let _ = self.release.lock().unwrap().recv();
+            Ok(())
+        }
+
+        fn next_batch(&self, _: BatchRequest<'_>) -> Result<Batch> {
+            let _ = self.entered.send("batch");
+            let _ = self.release.lock().unwrap().recv();
+            Ok(Batch::Checkpoint)
+        }
+
+        fn stop(&self, _: RunId<'_>) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn reconcile(&self, _: RunId<'_>) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let service = Arc::new(
+        Localizer::open(
+            dir.path().join("local"),
+            Box::new(FakeMedia),
+            Box::new(BlockingProvider {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            }),
+        )
+        .unwrap(),
+    );
+    let job = prepare(&service, draft(dir.path(), &service), Scenario::Normal);
+    let job_id = job.id.clone();
+
+    // Start runs provider.start() in background without holding the DB mutex.
+    let s1 = Arc::clone(&service);
+    let id1 = job_id.clone();
+    let handle = thread::spawn(move || s1.action(&id1, Action::Start).unwrap());
+    assert_eq!(
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "start"
+    );
+
+    // While provider.start() is blocked, UI operations (list, import, advance) must NOT block!
+    let jobs = service.list().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].status, Status::Running);
+    // advance() must safely skip a job whose provider.start() is still in flight.
+    service.advance().unwrap();
+    let other = draft(dir.path(), &service);
+    assert_ne!(other.id, job_id);
+
+    release_tx.send(()).unwrap();
+    let started = handle.join().unwrap();
+    assert_eq!(started.status, Status::Running);
+
+    // Now test advance() blocking inside provider.next_batch(): DB must still stay unlocked!
+    {
+        let db = service.connection().unwrap();
+        let (_, mut record) = Localizer::load(&db, &job_id).unwrap();
+        record.job.updated_at = now() - 2000;
+        db.execute(
+            "UPDATE jobs SET record=?2 WHERE id=?1",
+            params![&job_id, serde_json::to_string(&record).unwrap()],
+        )
+        .unwrap();
+    }
+    let s2 = Arc::clone(&service);
+    let handle2 = thread::spawn(move || s2.advance().unwrap());
+    assert_eq!(
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "batch"
+    );
+
+    // UI reads and writes to another job must complete immediately while batch is running.
+    assert_eq!(service.list().unwrap().len(), 2);
+    let mut other_settings = other.settings;
+    other_settings.title = "Edited while Colab runs".into();
+    assert_eq!(
+        service
+            .settings(&other.id, other_settings)
+            .unwrap()
+            .settings
+            .title,
+        "Edited while Colab runs"
+    );
+
+    release_tx.send(()).unwrap();
+    handle2.join().unwrap();
+    assert_eq!(service.get(&job_id).unwrap().completed_steps, 1);
+}
+
+#[test]
+fn delete_removes_inactive_job_and_cleans_unreferenced_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("state");
+    let service = Localizer::open(root.clone(), Box::new(FakeMedia), Box::new(MockColab)).unwrap();
+    let job = prepare(&service, draft(dir.path(), &service), Scenario::Normal);
+    let source = service.source_path(&job.id).unwrap();
+    let objects_before: Vec<_> = fs::read_dir(root.join("objects"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(objects_before.len(), 1);
+
+    // Cannot delete a running job.
+    let running = service.action(&job.id, Action::Start).unwrap();
+    assert_eq!(running.status, Status::Running);
+    assert!(service.delete(&job.id).is_err());
+
+    // Pause cleanly stops MockColab -> now delete succeeds.
+    let paused = service.action(&job.id, Action::Pause).unwrap();
+    assert_eq!(paused.status, Status::Paused);
+    assert_eq!(paused.cleanup, Cleanup::Stopped);
+    service.delete(&job.id).unwrap();
+
+    assert!(service.list().unwrap().is_empty());
+    assert!(service.get(&job.id).is_err());
+    // Orphaned CAS object removed, original source media preserved.
+    let objects_after: Vec<_> = fs::read_dir(root.join("objects")).unwrap().collect();
+    assert!(objects_after.is_empty());
+    assert!(source.is_file());
+}
+
+#[test]
+fn batch_queue_runs_multiple_videos_sequentially_to_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Localizer::open(
+        dir.path().join("state"),
+        Box::new(FakeMedia),
+        Box::new(MockColab),
+    )
+    .unwrap();
+    let job1 = draft(dir.path(), &service);
+    let job2 = draft(dir.path(), &service);
+    let job3 = draft(dir.path(), &service);
+
+    let batch = BatchSettings {
+        domain: "Kỹ thuật phần mềm".into(),
+        audience: "Sinh viên".into(),
+        source_lang: SourceLanguage::Auto,
+        target_lang: Language::Jp,
+        profile: Profile::Balanced,
+        privacy: Privacy::Internal,
+        max_minutes: 30,
+        max_cu: 5.0,
+        glossary: "machine learning → học máy".into(),
+        simulated_consent: true,
+        scenario: Scenario::Normal,
+    };
+
+    let queued = service
+        .enqueue_batch(&[job1.id.clone(), job2.id.clone(), job3.id.clone()], batch)
+        .unwrap();
+    assert_eq!(queued.len(), 3);
+    assert!(queued.iter().all(|j| j.status == Status::Queued
+        && j.settings.source_lang == SourceLanguage::Auto
+        && j.settings.target_lang == Language::Jp));
+
+    // Dequeue job3 before running -> back to Draft.
+    let removed = service.dequeue(&job3.id).unwrap();
+    assert_eq!(removed.status, Status::Draft);
+
+    // Advance repeatedly: job1 auto-prepares, starts, completes to Review; then job2 auto-starts and completes!
+    for _ in 0..40 {
+        {
+            let db = service.connection().unwrap();
+            for mut record in Localizer::records(&db).unwrap() {
+                if record.job.status == Status::Running {
+                    record.job.updated_at = now() - 2000;
+                    db.execute(
+                        "UPDATE jobs SET record=?2 WHERE id=?1",
+                        params![record.job.id, serde_json::to_string(&record).unwrap()],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        service.advance().unwrap();
+        if service.get(&job1.id).unwrap().status == Status::Review
+            && service.get(&job2.id).unwrap().status == Status::Review
+        {
+            break;
+        }
+    }
+
+    let j1 = service.get(&job1.id).unwrap();
+    let j2 = service.get(&job2.id).unwrap();
+    let j3 = service.get(&job3.id).unwrap();
+    assert_eq!(j1.status, Status::Review);
+    assert_eq!(j2.status, Status::Review);
+    assert_eq!(j3.status, Status::Draft);
+    assert_eq!(j1.settings.glossary, "machine learning → học máy");
+    assert_eq!(j2.settings.domain, "Kỹ thuật phần mềm");
+    let srt = service.export(&j1.id, ExportFormat::Srt).unwrap();
+    assert!(srt.filename.ends_with(".ja.srt"));
+    assert!(srt.content.contains("翻訳サンプル"));
+    let markdown = service.export(&j1.id, ExportFormat::Markdown).unwrap();
+    assert!(markdown
+        .content
+        .contains("シミュレーション結果 (AUTO → JP)"));
 }

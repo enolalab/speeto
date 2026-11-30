@@ -23,6 +23,8 @@ pub fn project() -> Job {
     let settings = Settings {
         title: "The Gravity of Orbits".into(),
         domain: "Vật lý thiên văn".into(),
+        source_lang: SourceLanguage::En,
+        target_lang: Language::Vi,
         glossary: "centripetal force → lực hướng tâm\nastronomical unit → đơn vị thiên văn\norbital velocity → vận tốc quỹ đạo".into(),
         ..Settings::for_media(&media)
     };

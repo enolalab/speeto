@@ -230,7 +230,6 @@ impl MediaProcessor for Ffmpeg {
                 .iter()
                 .filter(|track| {
                     track["codec_type"] == "subtitle"
-                        && matches!(track["tags"]["language"].as_str(), Some("eng" | "en"))
                         && matches!(
                             track["codec_name"].as_str(),
                             Some("subrip" | "mov_text" | "webvtt" | "ass" | "ssa")
@@ -252,7 +251,10 @@ impl MediaProcessor for Ffmpeg {
                     let track_id = format!("embedded-{index}");
                     if let Ok(track) = subtitle_track(
                         track_id,
-                        format!("Tiếng Anh · track {index}"),
+                        format!(
+                            "{} · #{index}",
+                            subtitle["tags"]["language"].as_str().unwrap_or("—")
+                        ),
                         &String::from_utf8_lossy(&output),
                         duration_ms,
                     ) {

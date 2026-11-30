@@ -75,6 +75,54 @@ fn card<'a>(content: impl Into<Ui<'a>>) -> container::Container<'a, Message> {
         .style(|_| painted(PANEL, LINE, 13.0))
 }
 
+fn progress_style(_: &Theme) -> progress_bar::Style {
+    progress_bar::Style {
+        background: LINE.into(),
+        bar: ACCENT.into(),
+        border: Border {
+            radius: 999.0.into(),
+            ..Default::default()
+        },
+    }
+}
+
+fn elapsed_label(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn progress_percent(job: &Job, value: f32) -> u32 {
+    let total = state::STEPS.len() as f32;
+    if job.completed_steps >= state::STEPS.len() {
+        100
+    } else if job.status == Status::Running {
+        ((value / total) * 100.0).clamp(1.0, 99.0).round() as u32
+    } else {
+        ((job.completed_steps as f32 / total) * 100.0).round() as u32
+    }
+}
+
+fn running_step_label(app: &App, job: &Job) -> String {
+    let completed = job.completed_steps.min(state::STEPS.len());
+    if app.is_job_pending(&job.id) && completed == 0 {
+        if app.live_provider() {
+            app.tr("Đang khởi tạo máy ảo Google Colab GPU…").into()
+        } else {
+            app.tr("Đang khởi tạo phiên mô phỏng…").into()
+        }
+    } else if let Some(step) = state::STEPS.get(completed) {
+        app.tr_args(
+            "Bước {0}/{1}: {2}",
+            &[&(completed + 1), &state::STEPS.len(), &app.tr(step)],
+        )
+    } else {
+        app.tr("Đang hoàn tất…").into()
+    }
+}
+
 fn scrolled<'a>(content: impl Into<Ui<'a>>) -> scrollable::Scrollable<'a, Message> {
     scrollable(content).style(|theme, status| {
         let mut style = scrollable::default(theme, status);
@@ -122,18 +170,21 @@ fn command<'a>(
     action: Option<Message>,
     kind: Button,
 ) -> button::Button<'a, Message> {
-    button(bold(
-        title,
-        12,
-        match kind {
-            Button::Primary => color!(0x202a11),
-            Button::Selected => ACCENT,
-            Button::Danger => BAD,
-            Button::Flat => MUTED,
-            Button::Secondary => TEXT,
-        },
-    ))
-    .padding([9, 12])
+    button(
+        bold(
+            title,
+            12,
+            match kind {
+                Button::Primary => color!(0x202a11),
+                Button::Selected => ACCENT,
+                Button::Danger => BAD,
+                Button::Flat => MUTED,
+                Button::Secondary => TEXT,
+            },
+        )
+        .wrapping(text::Wrapping::None),
+    )
+    .padding([9, 14])
     .on_press_maybe(action)
     .style(move |_: &Theme, status| {
         let (base, edge) = match kind {
@@ -171,8 +222,8 @@ fn action<'a>(
 }
 
 fn badge<'a>(content: impl iced::widget::text::IntoFragment<'a>, fg: Color, bg: Color) -> Ui<'a> {
-    container(bold(content, 10, fg))
-        .padding([4, 7])
+    container(bold(content, 10, fg).wrapping(text::Wrapping::None))
+        .padding([4, 8])
         .style(move |_| painted(bg, bg, 5.0))
         .into()
 }
@@ -240,17 +291,18 @@ fn title<'a>(
     column![bold(title, 15, TEXT), label(subtitle, 11, MUTED)].spacing(4)
 }
 
-fn status(job: &Job) -> Ui<'static> {
+fn status(app: &App, job: &Job) -> Ui<'static> {
     let (name, color, background) = match job.status {
-        Status::Draft => ("Bản nháp", MUTED, color!(0x2b2d34)),
-        Status::Running => ("Đang xử lý", ACCENT, DARK_GREEN),
-        Status::Paused => ("Đã tạm dừng", AMBER, DARK_AMBER),
-        Status::Interrupted => ("Bị gián đoạn", AMBER, DARK_AMBER),
-        Status::Review => ("Cần rà soát", AMBER, DARK_AMBER),
-        Status::Completed => ("Đã hoàn tất", ACCENT, DARK_GREEN),
-        Status::Cancelling => ("Đang xác minh dừng", AMBER, DARK_AMBER),
-        Status::Cancelled => ("Đã hủy", BAD, DARK_BAD),
-        Status::Failed => ("Xử lý lỗi", BAD, DARK_BAD),
+        Status::Draft => (app.tr("Bản nháp"), MUTED, color!(0x2b2d34)),
+        Status::Queued => (app.tr("Đang chờ lượt"), AMBER, DARK_AMBER),
+        Status::Running => (app.tr("Đang xử lý"), ACCENT, DARK_GREEN),
+        Status::Paused => (app.tr("Đã tạm dừng"), AMBER, DARK_AMBER),
+        Status::Interrupted => (app.tr("Bị gián đoạn"), AMBER, DARK_AMBER),
+        Status::Review => (app.tr("Cần rà soát"), AMBER, DARK_AMBER),
+        Status::Completed => (app.tr("Đã hoàn tất"), ACCENT, DARK_GREEN),
+        Status::Cancelling => (app.tr("Đang xác minh dừng"), AMBER, DARK_AMBER),
+        Status::Cancelled => (app.tr("Đã hủy"), BAD, DARK_BAD),
+        Status::Failed => (app.tr("Xử lý lỗi"), BAD, DARK_BAD),
     };
     badge(name, color, background)
 }
@@ -295,10 +347,10 @@ fn rail(app: &App) -> Ui<'_> {
         }
     };
     let tabs = [
-        (Page::Projects, "▤  Dự án"),
-        (Page::Queue, "☷  Hàng đợi"),
-        (Page::Glossary, "◇  Từ điển"),
-        (Page::Settings, "⚙  Cài đặt"),
+        (Page::Projects, app.tr("▤  Dự án")),
+        (Page::Queue, app.tr("☷  Hàng đợi")),
+        (Page::Glossary, app.tr("◇  Từ điển")),
+        (Page::Settings, app.tr("⚙  Cài đặt")),
     ];
     let mut rail = column![
         row![
@@ -309,13 +361,13 @@ fn rail(app: &App) -> Ui<'_> {
             .height(37),
             column![
                 bold("framewise", 22, TEXT),
-                label("Video Localizer", 10, MUTED)
+                label(app.tr("Video Localizer"), 10, MUTED)
             ]
         ]
         .spacing(10)
         .align_y(alignment::Vertical::Center),
         Space::with_height(14),
-        action("＋  Nhập video", Message::Import, Button::Primary).width(Fill),
+        action(app.tr("＋  Nhập video"), Message::Import, Button::Primary).width(Fill),
         Space::with_height(7),
     ]
     .spacing(8);
@@ -326,7 +378,7 @@ fn rail(app: &App) -> Ui<'_> {
         rail = rail
             .push(Space::with_height(5))
             .push(horizontal_rule(1))
-            .push(label("DỰ ÁN GẦN ĐÂY", 10, MUTED));
+            .push(label(app.tr("DỰ ÁN GẦN ĐÂY"), 10, MUTED));
         for job in app.jobs.iter().take(4) {
             let symbol = if state::is_sample(job) { "◈" } else { "▣" };
             let name: String = job.settings.title.chars().take(22).collect();
@@ -347,12 +399,12 @@ fn rail(app: &App) -> Ui<'_> {
     }
     rail = rail
         .push(Space::with_height(Fill))
-        .push(action("⊙  Trợ giúp", Message::Help, Button::Flat))
+        .push(action(app.tr("⊙  Trợ giúp"), Message::Help, Button::Flat))
         .push(
             card(
                 column![
-                    bold("Lưu trữ cục bộ", 11, TEXT),
-                    label("●  Hoạt động", 10, ACCENT)
+                    bold(app.tr("Lưu trữ cục bộ"), 11, TEXT),
+                    label(app.tr("●  Hoạt động"), 10, ACCENT)
                 ]
                 .spacing(4),
             )
@@ -371,13 +423,22 @@ fn topbar(app: &App) -> Ui<'_> {
     if app.size.width < 900.0 {
         items = items.push(action("☰", Message::Menu, Button::Flat));
     }
+    let live = app.live_provider();
     items = items
-        .push(bold("Không gian làm việc", 12, TEXT))
+        .push(bold(app.tr("Không gian làm việc"), 12, TEXT))
         .push(Space::with_width(Fill))
         .push(action(
-            "◇  Colab mô phỏng",
+            if live {
+                "●  Google Colab CLI"
+            } else {
+                app.tr("◇  Colab mô phỏng")
+            },
             Message::Go(Page::Settings),
-            Button::Secondary,
+            if live {
+                Button::Selected
+            } else {
+                Button::Secondary
+            },
         ))
         .push(action("?", Message::Help, Button::Flat));
     container(items)
@@ -387,26 +448,142 @@ fn topbar(app: &App) -> Ui<'_> {
         .into()
 }
 
+fn background_bar<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
+    let value = app.progress_value(job);
+    let pct = progress_percent(job, value);
+    let queued = app.queued_count();
+    let step = if queued > 0 {
+        app.tr_args(
+            "{0} · Còn {1} video chờ trong batch",
+            &[&running_step_label(app, job), &queued],
+        )
+    } else {
+        running_step_label(app, job)
+    };
+    let elapsed = elapsed_label(app.step_elapsed_secs());
+    let mut top = row![
+        badge(
+            if queued > 0 {
+                "●  Batch"
+            } else {
+                app.tr("●  Chạy nền")
+            },
+            ACCENT,
+            DARK_GREEN
+        ),
+        column![bold(&job.settings.title, 12, TEXT), label(step, 11, MUTED)]
+            .spacing(2)
+            .width(Fill),
+        bold(format!("{pct}%"), 12, ACCENT).wrapping(text::Wrapping::None),
+        label(elapsed, 11, MUTED).wrapping(text::Wrapping::None),
+    ]
+    .spacing(10)
+    .align_y(alignment::Vertical::Center);
+    if queued > 0 {
+        top = top.push(command(
+            app.tr("Dừng hàng đợi"),
+            (!app.busy).then_some(Message::ClearQueue),
+            Button::Secondary,
+        ));
+    }
+    top = top.push(action(
+        app.tr("Xem tiến độ →"),
+        Message::Open(job.id.clone()),
+        Button::Secondary,
+    ));
+    let content = column![
+        top,
+        progress_bar(0.0..=state::STEPS.len() as f32, value)
+            .height(6)
+            .style(progress_style),
+    ]
+    .spacing(8);
+    container(content)
+        .width(Fill)
+        .padding([10, 24])
+        .style(|_| painted(PANEL, DARK_GREEN, 0.0))
+        .into()
+}
+
+fn youtube_bar<'a>(app: &'a App, title_text: &'a str, current: usize, total: usize) -> Ui<'a> {
+    let total_f = total.max(1) as f32;
+    let wave = ((app.pulse as f32 * 0.4).sin() + 1.0) * 0.15;
+    let progress = ((current.saturating_sub(1) as f32) + 0.25 + wave).min(total_f);
+    let content = column![
+        row![
+            badge("⬇  YouTube", AMBER, DARK_AMBER),
+            column![
+                bold(title_text, 12, TEXT),
+                label(
+                    app.tr_args(
+                        "Đang tải và nhập video {0} / {1} trong nền…",
+                        &[&current, &total]
+                    ),
+                    11,
+                    MUTED
+                ),
+            ]
+            .spacing(2)
+            .width(Fill),
+            bold(format!("{current}/{total}"), 12, AMBER).wrapping(text::Wrapping::None),
+        ]
+        .spacing(10)
+        .align_y(alignment::Vertical::Center),
+        progress_bar(0.0..=total_f, progress)
+            .height(5)
+            .style(progress_style),
+    ]
+    .spacing(7);
+    container(content)
+        .width(Fill)
+        .padding([9, 24])
+        .style(|_| painted(PANEL, DARK_AMBER, 0.0))
+        .into()
+}
+
 fn heading<'a>(name: &'a str, description: &'a str) -> Column<'a, Message> {
     column![bold(name, 35, TEXT), label(description, 12, MUTED)].spacing(6)
 }
 
 fn project_list(app: &App, queue: bool) -> Ui<'_> {
+    let eligible_count = app.batch_eligible_jobs().len();
+    let queued_count = app.queued_count();
+    let mut top_actions = row![if queue {
+        heading(
+            app.tr("Hàng đợi"),
+            app.tr("Theo dõi tiến độ, chạy hàng loạt (batch) và phiên cần xác minh."),
+        )
+    } else {
+        heading(
+            app.tr("Dự án"),
+            app.tr("Mở tác vụ đã lưu, nhập nhiều video hoặc dán danh sách phát YouTube."),
+        )
+    }
+    .width(Fill),]
+    .spacing(9)
+    .align_y(alignment::Vertical::Center);
+    if queue && queued_count > 0 {
+        top_actions = top_actions.push(command(
+            app.tr_args("Dừng hàng đợi ({0})", &[&queued_count]),
+            (!app.busy).then_some(Message::ClearQueue),
+            Button::Secondary,
+        ));
+    }
+    if eligible_count > 0 {
+        top_actions = top_actions.push(command(
+            app.tr_args("▶  Chạy hàng loạt ({0})", &[&eligible_count]),
+            (!app.busy).then_some(Message::OpenBatch),
+            Button::Selected,
+        ));
+    }
+    top_actions = top_actions.push(action(
+        app.tr("＋ Nhập video / YouTube"),
+        Message::Import,
+        Button::Primary,
+    ));
     let mut body = column![
-        row![
-            if queue {
-                heading(
-                    "Hàng đợi",
-                    "Theo dõi tiến độ, checkpoint và phiên cần xác minh.",
-                )
-            } else {
-                heading("Dự án", "Mở tác vụ đã lưu hoặc nhập một bài giảng mới.")
-            },
-            Space::with_width(Fill),
-            action("＋ Nhập video", Message::Import, Button::Primary)
-        ]
-        .align_y(alignment::Vertical::Center),
-        input("Tìm dự án…", &app.search, Message::Search).width(320),
+        top_actions,
+        input(app.tr("Tìm dự án…"), &app.search, Message::Search).width(320),
     ]
     .spacing(15);
     let query = app.search.trim().to_lowercase();
@@ -418,7 +595,9 @@ fn project_list(app: &App, queue: bool) -> Ui<'_> {
     {
         if !format!(
             "{} {} {}",
-            job.settings.title, job.settings.domain, job.media.file_name
+            job.settings.title,
+            app.tr(&job.settings.domain),
+            job.media.file_name
         )
         .to_lowercase()
         .contains(&query)
@@ -433,35 +612,73 @@ fn project_list(app: &App, queue: bool) -> Ui<'_> {
                 .content_fit(ContentFit::Cover)
                 .into()
         } else {
-            badge("▣  Media", ACCENT, DARK_GREEN)
+            badge(app.tr("▣  Media"), ACCENT, DARK_GREEN)
         };
-        body = body.push(
-            card(
-                row![
-                    thumbnail,
-                    title(
-                        &job.settings.title,
-                        format!("{} · {}", job.media.file_name, clock(job.media.duration_ms))
-                    ),
-                    Space::with_width(Fill),
-                    status(job),
-                    action("Mở ↗", Message::Open(job.id.clone()), Button::Secondary)
-                ]
-                .spacing(12)
-                .align_y(alignment::Vertical::Center),
+        let mut header = row![
+            thumbnail,
+            title(
+                &job.settings.title,
+                format!("{} · {}", job.media.file_name, clock(job.media.duration_ms))
             )
-            .padding(13),
-        );
+            .width(Fill),
+            status(app, job),
+        ]
+        .spacing(12)
+        .align_y(alignment::Vertical::Center);
+        if job.status == Status::Queued {
+            header = header.push(command(
+                app.tr("Bỏ khỏi hàng đợi"),
+                (!app.busy).then_some(Message::DequeueJob(job.id.clone())),
+                Button::Secondary,
+            ));
+        }
+        if app.can_delete(job) {
+            header = header.push(command(
+                app.tr("Xóa"),
+                (!app.busy).then_some(Message::RequestDelete(job.id.clone())),
+                Button::Danger,
+            ));
+        }
+        header = header.push(action(
+            app.tr("Mở ↗"),
+            Message::Open(job.id.clone()),
+            Button::Secondary,
+        ));
+        let item: Ui<'_> = if job.status == Status::Running {
+            let value = app.progress_value(job);
+            let pct = progress_percent(job, value);
+            let step = running_step_label(app, job);
+            let elapsed = elapsed_label(app.step_elapsed_secs());
+            column![
+                header,
+                row![
+                    label(step, 11, MUTED),
+                    Space::with_width(Fill),
+                    bold(format!("{pct}%"), 11, ACCENT),
+                    label(elapsed, 11, MUTED),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                progress_bar(0.0..=state::STEPS.len() as f32, value)
+                    .height(6)
+                    .style(progress_style),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            header.into()
+        };
+        body = body.push(card(item).padding(13));
     }
     if !visible {
         body = body.push(
             card(title(
                 if queue {
-                    "Hàng đợi đang trống"
+                    app.tr("Hàng đợi đang trống")
                 } else {
-                    "Không tìm thấy dự án"
+                    app.tr("Không tìm thấy dự án")
                 },
-                "Nhập một tệp media hoặc tìm theo tên khác.",
+                app.tr("Nhập một tệp media hoặc tìm theo tên khác."),
             ))
             .padding(24),
         );
@@ -472,8 +689,11 @@ fn project_list(app: &App, queue: bool) -> Ui<'_> {
 fn glossary(app: &App) -> Ui<'_> {
     let query = app.search.trim().to_lowercase();
     let mut list = column![
-        heading("Từ điển", "Thuật ngữ và cách dịch được lưu theo dự án."),
-        input("Tìm thuật ngữ…", &app.search, Message::Search).width(320),
+        heading(
+            app.tr("Từ điển"),
+            app.tr("Thuật ngữ và cách dịch được lưu theo dự án.")
+        ),
+        input(app.tr("Tìm thuật ngữ…"), &app.search, Message::Search).width(320),
     ]
     .spacing(14);
     let mut found = false;
@@ -486,7 +706,7 @@ fn glossary(app: &App) -> Ui<'_> {
             else {
                 continue;
             };
-            if !format!("{line} {}", job.settings.domain)
+            if !format!("{line} {}", app.tr(&job.settings.domain))
                 .to_lowercase()
                 .contains(&query)
             {
@@ -496,10 +716,14 @@ fn glossary(app: &App) -> Ui<'_> {
             list = list.push(
                 card(
                     row![
-                        title(term.trim(), &job.settings.domain),
+                        title(term.trim(), app.tr(&job.settings.domain)),
                         Space::with_width(Fill),
                         bold(definition.trim(), 13, ACCENT),
-                        action("Mở dự án", Message::Open(job.id.clone()), Button::Secondary),
+                        action(
+                            app.tr("Mở dự án"),
+                            Message::Open(job.id.clone()),
+                            Button::Secondary
+                        ),
                     ]
                     .spacing(12)
                     .align_y(alignment::Vertical::Center),
@@ -511,8 +735,8 @@ fn glossary(app: &App) -> Ui<'_> {
     if !found {
         list = list.push(
             card(title(
-                "Chưa tìm thấy thuật ngữ",
-                "Thêm thuật ngữ trong phần thiết lập bài giảng.",
+                app.tr("Chưa tìm thấy thuật ngữ"),
+                app.tr("Thêm thuật ngữ trong phần thiết lập bài giảng."),
             ))
             .padding(24),
         );
@@ -522,20 +746,41 @@ fn glossary(app: &App) -> Ui<'_> {
 
 fn settings(app: &App) -> Ui<'_> {
     let health = app.health.as_ref();
-    let mut values = column![title("Trạng thái thiết lập", "Ứng dụng desktop · Iced")].spacing(15);
+    let colab_cli = health.is_some_and(|health| health.colab_cli);
+    let live = app.live_provider();
+    let colab_detail = if live {
+        app.tr("Google Colab CLI · GPU thật")
+    } else if colab_cli {
+        app.tr("Mô phỏng · 0 CU (Colab CLI sẵn sàng)")
+    } else {
+        app.tr("Mô phỏng · 0 CU (chưa tìm thấy colab CLI)")
+    };
+    let mut values = column![title(
+        app.tr("Trạng thái thiết lập"),
+        app.tr("Ứng dụng desktop · Iced")
+    )]
+    .spacing(15);
     for (name, detail, ready) in [
         (
             "FFmpeg / FFprobe",
             if health.is_some_and(|health| health.ffmpeg && health.ffprobe) {
-                "Sẵn sàng"
+                app.tr("Sẵn sàng")
             } else {
-                "Kiểm tra đường dẫn executable trong hướng dẫn"
+                app.tr("Kiểm tra đường dẫn executable trong hướng dẫn")
             },
             health.is_some_and(|health| health.ffmpeg && health.ffprobe),
         ),
-        ("Google Colab", "Mô phỏng · 0 CU", true),
-        ("Google Drive", "Đã tắt", true),
-        ("Ngôn ngữ", "Tiếng Anh → Tiếng Việt", true),
+        ("Google Colab", colab_detail, live || colab_cli),
+        (
+            "yt-dlp (YouTube)",
+            if health.is_some_and(|health| health.yt_dlp) {
+                app.tr("Sẵn sàng · Hỗ trợ tải video & playlist")
+            } else {
+                app.tr("Chưa tìm thấy yt-dlp (đặt FRAMEWISE_YT_DLP hoặc cài yt-dlp)")
+            },
+            health.is_some_and(|health| health.yt_dlp),
+        ),
+        ("Google Drive", app.tr("Đã tắt"), true),
     ] {
         values = values.push(horizontal_rule(1)).push(row![
             bold(name, 13, TEXT),
@@ -543,46 +788,100 @@ fn settings(app: &App) -> Ui<'_> {
             label(detail, 12, if ready { ACCENT } else { AMBER })
         ]);
     }
+    values = values.push(horizontal_rule(1)).push(
+        column![
+            title(
+                app.tr("Chế độ xử lý AI"),
+                if colab_cli {
+                    app.tr("Đổi giữa mô phỏng (0 CU) và Google Colab CLI (GPU thật) khi không có tác vụ đang chạy.")
+                } else {
+                    app.tr("Cài và đăng nhập colab CLI (hoặc đặt FRAMEWISE_COLAB) để bật GPU thật.")
+                }
+            ),
+            row![
+                command(
+                    app.tr("Mô phỏng · 0 CU"),
+                    (!app.busy).then_some(Message::SetLiveProvider(false)),
+                    if !live {
+                        Button::Selected
+                    } else {
+                        Button::Secondary
+                    }
+                ),
+                command(
+                    app.tr("Colab CLI · GPU thật"),
+                    (!app.busy && colab_cli).then_some(Message::SetLiveProvider(true)),
+                    if live {
+                        Button::Selected
+                    } else {
+                        Button::Secondary
+                    }
+                )
+            ]
+            .spacing(8)
+        ]
+        .spacing(10),
+    );
     column![
         row![
             heading(
-                "Cài đặt",
-                "Kiểm tra công cụ, quyền riêng tư và chế độ xử lý."
+                app.tr("Cài đặt"),
+                app.tr("Quản lý ngôn ngữ, công cụ và chế độ xử lý.")
             ),
             Space::with_width(Fill),
-            action("Kiểm tra lại", Message::Health, Button::Secondary)
+            action(app.tr("Kiểm tra lại"), Message::Health, Button::Secondary)
         ]
         .align_y(alignment::Vertical::Center),
+        card(
+            column![
+                field(
+                    app.tr("Ngôn ngữ giao diện"),
+                    dropdown(Language::ALL, Some(app.prefs.ui_lang), Message::UiLanguage,)
+                ),
+                language_fields(
+                    app,
+                    app.tr("Ngôn ngữ đầu vào mặc định"),
+                    app.tr("Ngôn ngữ đầu ra mặc định"),
+                    app.prefs.default_source_lang,
+                    app.prefs.default_target_lang,
+                    Message::DefaultSourceLanguage,
+                    Message::DefaultTargetLanguage,
+                ),
+            ]
+            .spacing(12)
+        )
+        .padding(20)
+        .max_width(760),
         card(values).padding(20).max_width(760)
     ]
     .spacing(17)
     .into()
 }
 
-fn media_details(job: &Job) -> Ui<'_> {
+fn media_details<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
     let values = column![
-        title("Tệp nguồn", &job.media.file_name),
+        title(app.tr("Tệp nguồn"), &job.media.file_name),
         horizontal_rule(1),
         row![
-            label("Thời lượng", 12, MUTED),
+            label(app.tr("Thời lượng"), 12, MUTED),
             Space::with_width(Fill),
             bold(clock(job.media.duration_ms), 12, TEXT)
         ],
         row![
-            label("Track âm thanh", 12, MUTED),
+            label(app.tr("Track âm thanh"), 12, MUTED),
             Space::with_width(Fill),
             bold(job.media.audio_tracks.to_string(), 12, TEXT)
         ],
         row![
-            label("Phụ đề đã kiểm tra", 12, MUTED),
+            label(app.tr("Phụ đề đã kiểm tra"), 12, MUTED),
             Space::with_width(Fill),
             bold(job.tracks.len().to_string(), 12, TEXT)
         ],
         label(
             if job.prepared {
-                "●  Âm thanh đã lưu trên thiết bị"
+                app.tr("●  Âm thanh đã lưu trên thiết bị")
             } else {
-                "Trích âm thanh trước khi bắt đầu xử lý."
+                app.tr("Trích âm thanh trước khi bắt đầu xử lý.")
             },
             11,
             if job.prepared { ACCENT } else { MUTED }
@@ -597,6 +896,80 @@ fn field<'a>(title: &'a str, content: impl Into<Ui<'a>>) -> Ui<'a> {
         .spacing(5)
         .width(Fill)
         .into()
+}
+
+fn dropdown<'a, T>(
+    options: impl Into<Vec<T>>,
+    selected: Option<T>,
+    on_select: impl Fn(T) -> Message + 'a,
+) -> Ui<'a>
+where
+    T: Clone + PartialEq + ToString + 'a,
+{
+    pick_list(options.into(), selected, on_select)
+        .width(Fill)
+        .text_size(12)
+        .style(select_style)
+        .text_shaping(text::Shaping::Advanced)
+        .menu_style(menu_style)
+        .into()
+}
+
+#[derive(Clone, PartialEq)]
+struct LocalizedChoice<T>(T, &'static str);
+
+impl<T> std::fmt::Display for LocalizedChoice<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.1)
+    }
+}
+
+fn context_picker<'a>(
+    app: &App,
+    options: &[&'static str],
+    selected: &str,
+    on_select: impl Fn(String) -> Message + 'a,
+) -> Ui<'a> {
+    let options: Vec<_> = options
+        .iter()
+        .map(|&value| LocalizedChoice(value, app.tr(value)))
+        .collect();
+    let selected = options.iter().find(|choice| choice.0 == selected).cloned();
+    dropdown(options, selected, move |choice| on_select(choice.0.into()))
+}
+
+fn source_label(app: &App, source: SourceLanguage) -> &'static str {
+    source
+        .as_language()
+        .map_or(app.tr("Tự nhận diện"), Language::label)
+}
+
+fn language_fields<'a>(
+    app: &App,
+    input_label: &'static str,
+    output_label: &'static str,
+    source: SourceLanguage,
+    target: Language,
+    on_source: impl Fn(SourceLanguage) -> Message + 'a,
+    on_target: impl Fn(Language) -> Message + 'a,
+) -> Ui<'a> {
+    let choices = SourceLanguage::ALL.map(|value| LocalizedChoice(value, source_label(app, value)));
+    row![
+        field(
+            input_label,
+            dropdown(
+                choices,
+                Some(LocalizedChoice(source, source_label(app, source))),
+                move |choice| on_source(choice.0),
+            )
+        ),
+        field(
+            output_label,
+            dropdown(Language::ALL, Some(target), on_target)
+        ),
+    ]
+    .spacing(11)
+    .into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -620,15 +993,15 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
         row![
             badge(
                 if draft.confirm {
-                    "✓  Thiết lập bài giảng"
+                    app.tr("✓  Thiết lập bài giảng")
                 } else {
-                    "1  Thiết lập bài giảng"
+                    app.tr("1  Thiết lập bài giảng")
                 },
                 ACCENT,
                 DARK_GREEN
             ),
             badge(
-                "2  Xác nhận và chạy",
+                app.tr("2  Xác nhận và chạy"),
                 if draft.confirm { ACCENT } else { MUTED },
                 if draft.confirm { DARK_GREEN } else { PANEL }
             )
@@ -641,42 +1014,62 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
         .tracks
         .iter()
         .find(|track| Some(track.id.as_str()) == settings.subtitle_id.as_deref());
+    let live = app.live_provider();
     if draft.confirm {
         form = form
             .push(title(
-                "Xác nhận trước khi chạy",
-                "Kiểm tra dữ liệu và giới hạn của tác vụ này.",
+                app.tr("Xác nhận trước khi chạy"),
+                app.tr("Kiểm tra dữ liệu và giới hạn của tác vụ này."),
             ))
+            .push(label(language_pair(app, settings), 12, TEXT))
             .push(notice(
-                "Chế độ mô phỏng giữ dữ liệu trên máy. Mức sử dụng của tác vụ là 0 CU.",
+                if live {
+                    app.tr("Chế độ Google Colab CLI sẽ gửi dữ liệu đã chọn lên máy ảo GPU Google Colab và tiêu tốn Compute Units (CU).")
+                } else {
+                    app.tr("Chế độ mô phỏng giữ dữ liệu trên máy. Mức sử dụng của tác vụ là 0 CU.")
+                },
                 false,
             ))
             .push(title(
-                "Dữ liệu dự kiến của luồng Colab",
-                if track.is_some() {
-                    "Phụ đề đã chọn và ngữ cảnh dự án"
+                if live {
+                    app.tr("Dữ liệu gửi lên Google Colab")
                 } else {
-                    "Âm thanh trích xuất và ngữ cảnh dự án"
+                    app.tr("Dữ liệu dự kiến của luồng Colab")
+                },
+                if track.is_some() {
+                    app.tr("Phụ đề đã chọn và ngữ cảnh dự án")
+                } else if live {
+                    app.tr("Âm thanh FLAC 16 kHz mono và ngữ cảnh dự án")
+                } else {
+                    app.tr("Âm thanh trích xuất và ngữ cảnh dự án")
                 },
             ))
             .push(title(
-                "Google Drive đã tắt",
-                "Video gốc và checkpoint được giữ cục bộ.",
+                app.tr("Google Drive đã tắt"),
+                app.tr("Video gốc và checkpoint được giữ cục bộ."),
             ))
             .push(title(
-                "Chi phí Colab thật",
-                "Chưa có ước tính cho môi trường thực.",
+                if live {
+                    app.tr("Phiên Google Colab GPU")
+                } else {
+                    app.tr("Chi phí Colab thật")
+                },
+                if live {
+                    app.tr("Tự động chọn L4 / T4 và dừng phiên ngay sau khi lưu kết quả.")
+                } else {
+                    app.tr("Chế độ mô phỏng dùng 0 CU. Đổi sang Colab CLI trong Cài đặt để chạy GPU thật.")
+                },
             ))
             .push(
                 row![
                     field(
-                        "Giới hạn thời gian (phút)",
+                        app.tr("Giới hạn thời gian (phút)"),
                         input("1–180", &draft.minutes, |value| Message::Field(
                             DraftField::Minutes(value)
                         ))
                     ),
                     field(
-                        "Ngân sách dự kiến (CU)",
+                        app.tr("Ngân sách dự kiến (CU)"),
                         input("0–100", &draft.budget, |value| Message::Field(
                             DraftField::Budget(value)
                         ))
@@ -684,28 +1077,58 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                 ]
                 .spacing(11),
             );
+        let other_running = app
+            .running_job()
+            .is_some_and(|running| running.id != job.id);
+        let pending = app.is_job_pending(&job.id);
         if restricted {
             form = form.push(notice(
-                "Dữ liệu hạn chế cần model chạy tại máy. Luồng này dùng mô phỏng Colab.",
+                if live {
+                    app.tr("Dữ liệu hạn chế cần model chạy tại máy và không được phép gửi lên Google Colab.")
+                } else {
+                    app.tr("Dữ liệu hạn chế cần model chạy tại máy. Luồng này dùng mô phỏng Colab.")
+                },
                 true,
+            ));
+        }
+        if other_running {
+            form = form.push(notice(
+                app.tr("Một tác vụ khác đang chạy nền. Hãy chờ hoàn tất hoặc tạm dừng tác vụ đó trước khi khởi chạy phiên mới."),
+                false,
             ));
         }
         form = form
             .push(
                 checkbox(
-                    "Tôi đồng ý chạy tác vụ mô phỏng với cấu hình trên.",
+                    if live {
+                        app.tr("Tôi đồng ý gửi dữ liệu đã chọn lên Google Colab để xử lý.")
+                    } else {
+                        app.tr("Tôi đồng ý chạy tác vụ mô phỏng với cấu hình trên.")
+                    },
                     settings.simulated_consent,
                 )
                 .size(17)
+                .text_shaping(text::Shaping::Advanced)
                 .on_toggle(|value| Message::Field(DraftField::Consent(value))),
             )
             .push(
                 row![
                     Space::with_width(Fill),
-                    action("Quay lại", Message::Back, Button::Secondary),
+                    action(app.tr("Quay lại"), Message::Back, Button::Secondary),
                     command(
-                        "Chạy mô phỏng →",
-                        (valid && !app.busy && !restricted && settings.simulated_consent)
+                        if pending {
+                            app.tr("Đang khởi chạy…")
+                        } else if live {
+                            app.tr("Chạy trên Colab →")
+                        } else {
+                            app.tr("Chạy mô phỏng →")
+                        },
+                        (valid
+                            && !app.busy
+                            && !pending
+                            && !other_running
+                            && !restricted
+                            && settings.simulated_consent)
                             .then_some(Message::Start),
                         Button::Primary
                     )
@@ -713,17 +1136,11 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                 .spacing(8),
             );
     } else {
-        let domain = state::DOMAINS
-            .into_iter()
-            .find(|value| *value == settings.domain);
-        let audience = state::AUDIENCES
-            .into_iter()
-            .find(|value| *value == settings.audience);
         let privacy_options = [
-            "Công khai",
-            "Nội bộ",
-            "Bảo mật",
-            "Hạn chế · chỉ xử lý cục bộ",
+            app.tr("Công khai"),
+            app.tr("Nội bộ"),
+            app.tr("Bảo mật"),
+            app.tr("Hạn chế · chỉ xử lý cục bộ"),
         ];
         let privacy = match settings.privacy {
             Privacy::Public => 0,
@@ -733,11 +1150,11 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
         };
         let mut tracks = vec![Track {
             id: None,
-            title: "Dùng nhận dạng âm thanh".into(),
+            title: app.tr("Dùng nhận dạng âm thanh").into(),
         }];
         tracks.extend(job.tracks.iter().map(|track| Track {
             id: Some(track.id.clone()),
-            title: format!("{} · {} đoạn", track.label, track.cue_count),
+            title: app.tr_args("{0} · {1} đoạn", &[&track.label, &track.cue_count]),
         }));
         let selected = tracks
             .iter()
@@ -745,11 +1162,20 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
             .cloned();
         form = form
             .push(title(
-                "Thiết lập bài giảng",
-                "Chọn ngữ cảnh và người học để định hướng bản dịch.",
+                app.tr("Thiết lập bài giảng"),
+                app.tr("Chọn ngữ cảnh và người học để định hướng bản dịch."),
+            ))
+            .push(language_fields(
+                app,
+                app.tr("Ngôn ngữ đầu vào"),
+                app.tr("Ngôn ngữ đầu ra"),
+                settings.source_lang,
+                settings.target_lang,
+                |value| Message::Field(DraftField::SourceLanguage(value)),
+                |value| Message::Field(DraftField::TargetLanguage(value)),
             ))
             .push(field(
-                "Tên dự án",
+                app.tr("Tên dự án"),
                 input("", &settings.title, |value| {
                     Message::Field(DraftField::Title(value))
                 }),
@@ -757,33 +1183,25 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
             .push(
                 row![
                     field(
-                        "Chủ đề",
-                        pick_list(state::DOMAINS, domain, |value| Message::Field(
-                            DraftField::Domain(value.into())
-                        ))
-                        .width(Fill)
-                        .text_size(12)
-                        .style(select_style)
-                        .menu_style(menu_style)
+                        app.tr("Chủ đề"),
+                        context_picker(app, &state::DOMAINS, &settings.domain, |value| {
+                            Message::Field(DraftField::Domain(value))
+                        })
                     ),
                     field(
-                        "Đối tượng học",
-                        pick_list(state::AUDIENCES, audience, |value| Message::Field(
-                            DraftField::Audience(value.into())
-                        ))
-                        .width(Fill)
-                        .text_size(12)
-                        .style(select_style)
-                        .menu_style(menu_style)
+                        app.tr("Đối tượng học"),
+                        context_picker(app, &state::AUDIENCES, &settings.audience, |value| {
+                            Message::Field(DraftField::Audience(value))
+                        })
                     ),
                 ]
                 .spacing(11),
             )
             .push(field(
-                "Chất lượng xử lý",
+                app.tr("Chất lượng xử lý"),
                 row![
                     action(
-                        "Tiết kiệm",
+                        app.tr("Tiết kiệm"),
                         Message::Field(DraftField::Profile(Profile::Economy)),
                         if matches!(settings.profile, Profile::Economy) {
                             Button::Selected
@@ -792,7 +1210,7 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                         }
                     ),
                     action(
-                        "Cân bằng",
+                        app.tr("Cân bằng"),
                         Message::Field(DraftField::Profile(Profile::Balanced)),
                         if matches!(settings.profile, Profile::Balanced) {
                             Button::Selected
@@ -801,7 +1219,7 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                         }
                     ),
                     action(
-                        "Chuyên sâu",
+                        app.tr("Chuyên sâu"),
                         Message::Field(DraftField::Profile(Profile::Expert)),
                         if matches!(settings.profile, Profile::Expert) {
                             Button::Selected
@@ -813,7 +1231,7 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                 .spacing(7),
             ))
             .push(field(
-                "Phân loại dữ liệu",
+                app.tr("Phân loại dữ liệu"),
                 pick_list(
                     privacy_options,
                     Some(privacy_options[privacy]),
@@ -834,15 +1252,19 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                 )
                 .text_size(12)
                 .style(select_style)
+                .text_shaping(text::Shaping::Advanced)
                 .menu_style(menu_style)
                 .width(Fill),
             ))
             .push(
                 row![
-                    title("Phụ đề tiếng Anh", "Kiểm tra mẫu trước khi tái sử dụng."),
+                    title(
+                        app.tr("Phụ đề nguồn"),
+                        app.tr("Kiểm tra mẫu trước khi tái sử dụng.")
+                    ),
                     Space::with_width(Fill),
                     command(
-                        "+ Thêm SRT/VTT",
+                        app.tr("+ Thêm SRT/VTT"),
                         (!app.busy).then_some(Message::Attach),
                         Button::Secondary
                     )
@@ -856,11 +1278,12 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                 .width(Fill)
                 .text_size(12)
                 .style(select_style)
+                .text_shaping(text::Shaping::Advanced)
                 .menu_style(menu_style),
             );
         if let Some(track) = track {
             let mut sample = column![bold(
-                format!("Độ phủ theo thời gian · {}%", track.coverage),
+                app.tr_args("Độ phủ theo thời gian · {0}%", &[&track.coverage]),
                 12,
                 ACCENT
             )]
@@ -875,33 +1298,37 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
             form = form.push(card(sample).padding(10));
         }
         form = form.push(action(
-            "⌄  Từ điển và tùy chọn mô phỏng",
+            if live {
+                app.tr("⌄  Từ điển dự án")
+            } else {
+                app.tr("⌄  Từ điển và tùy chọn mô phỏng")
+            },
             Message::Advanced,
             Button::Flat,
         ));
         if draft.advanced {
-            let scenarios = [
-                "Chạy đến bước rà soát",
-                "Mất kết nối sau checkpoint",
-                "Chờ xác minh phiên đã dừng",
-            ];
-            let choice = [Scenario::Normal, Scenario::Disconnect, Scenario::Cleanup];
-            let index = choice
-                .iter()
-                .position(|value| *value == settings.scenario)
-                .unwrap_or_default();
-            form = form
-                .push(field(
-                    "Từ điển dự án",
-                    text_editor(&draft.glossary)
-                        .placeholder("centripetal force → lực hướng tâm")
-                        .height(90)
-                        .padding(9)
-                        .size(12)
-                        .on_action(Message::GlossaryEdit),
-                ))
-                .push(field(
-                    "Kịch bản mô phỏng",
+            form = form.push(field(
+                app.tr("Từ điển dự án"),
+                text_editor(&draft.glossary)
+                    .placeholder(app.tr("centripetal force → lực hướng tâm"))
+                    .height(90)
+                    .padding(9)
+                    .size(12)
+                    .on_action(Message::GlossaryEdit),
+            ));
+            if !live {
+                let scenarios = [
+                    app.tr("Chạy đến bước rà soát"),
+                    app.tr("Mất kết nối sau checkpoint"),
+                    app.tr("Chờ xác minh phiên đã dừng"),
+                ];
+                let choice = [Scenario::Normal, Scenario::Disconnect, Scenario::Cleanup];
+                let index = choice
+                    .iter()
+                    .position(|value| *value == settings.scenario)
+                    .unwrap_or_default();
+                form = form.push(field(
+                    app.tr("Kịch bản mô phỏng"),
                     pick_list(scenarios, Some(scenarios[index]), move |value| {
                         let index = scenarios
                             .iter()
@@ -911,17 +1338,19 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                     })
                     .text_size(12)
                     .style(select_style)
+                    .text_shaping(text::Shaping::Advanced)
                     .menu_style(menu_style)
                     .width(Fill),
                 ));
+            }
         }
         form = form.push(row![
             Space::with_width(Fill),
             command(
                 if app.busy {
-                    "Đang chuẩn bị…"
+                    app.tr("Đang chuẩn bị…")
                 } else {
-                    "Chuẩn bị và tiếp tục →"
+                    app.tr("Chuẩn bị và tiếp tục →")
                 },
                 (valid && !app.busy).then_some(Message::Prepare),
                 Button::Primary
@@ -930,27 +1359,81 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
     }
     let main = card(form).padding(20);
     if app.size.width >= 1180.0 {
-        row![main, container(media_details(job)).width(310)]
+        row![main, container(media_details(app, job)).width(310)]
             .spacing(17)
             .into()
     } else {
-        column![main, media_details(job)].spacing(14).into()
+        column![main, media_details(app, job)].spacing(14).into()
     }
 }
 
 fn processing<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
     let completed = job.completed_steps.min(state::STEPS.len());
+    let pending = app.is_job_pending(&job.id);
+    let value = app.progress_value(job);
+    let pct = progress_percent(job, value);
+    let elapsed = elapsed_label(app.step_elapsed_secs());
+    let subtitle = if job.status == Status::Running && pending && completed == 0 {
+        if app.live_provider() {
+            app.tr_args("Đang kết nối Google Colab GPU… · {0}", &[&elapsed])
+        } else {
+            app.tr_args("Đang khởi tạo phiên mô phỏng… · {0}", &[&elapsed])
+        }
+    } else if job.status == Status::Running {
+        app.tr_args(
+            "Đã lưu {0} / {1} bước · Bước hiện tại: {2}",
+            &[&completed, &state::STEPS.len(), &elapsed],
+        )
+    } else {
+        app.tr_args("Đã lưu {0} / {1} bước", &[&completed, &state::STEPS.len()])
+    };
     let mut details = column![
-        title(
-            "Tiến độ xử lý",
-            format!("Đã lưu {completed} / {} bước", state::STEPS.len())
-        ),
-        progress_bar(0.0..=state::STEPS.len() as f32, completed as f32).height(8),
+        row![
+            title(app.tr("Tiến độ xử lý"), subtitle),
+            Space::with_width(Fill),
+            badge(
+                format!("{pct}%"),
+                if job.status == Status::Running || completed > 0 {
+                    ACCENT
+                } else {
+                    MUTED
+                },
+                if job.status == Status::Running || completed > 0 {
+                    DARK_GREEN
+                } else {
+                    LINE
+                }
+            ),
+        ]
+        .align_y(alignment::Vertical::Center),
+        progress_bar(0.0..=state::STEPS.len() as f32, value)
+            .height(10)
+            .style(progress_style),
     ]
     .spacing(9);
+    if job.status == Status::Running {
+        details = details.push(label(
+            app.tr("Tác vụ đang chạy nền — bạn có thể chuyển sang Dự án, Hàng đợi, Từ điển hoặc Cài đặt bất cứ lúc nào."),
+            12,
+            MUTED,
+        ));
+    }
     for (index, step) in state::STEPS.iter().enumerate() {
         let done = index < completed;
         let running = index == completed && job.status == Status::Running;
+        let step_status = if done {
+            app.tr("Đã lưu").to_string()
+        } else if running && pending && completed == 0 {
+            if app.live_provider() {
+                app.tr_args("Đang kết nối GPU · {0}", &[&elapsed])
+            } else {
+                app.tr_args("Đang khởi tạo · {0}", &[&elapsed])
+            }
+        } else if running {
+            app.tr_args("Đang chạy · {0}", &[&elapsed])
+        } else {
+            app.tr("Chờ xử lý").to_string()
+        };
         details = details.push(
             card(
                 row![
@@ -963,16 +1446,10 @@ fn processing<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
                         if done || running { ACCENT } else { MUTED },
                         if done || running { DARK_GREEN } else { LINE }
                     ),
-                    bold(*step, 13, TEXT),
+                    bold(app.tr(step), 13, TEXT),
                     Space::with_width(Fill),
                     label(
-                        if done {
-                            "Đã lưu"
-                        } else if running {
-                            "Đang chạy"
-                        } else {
-                            "Chờ xử lý"
-                        },
+                        step_status,
                         12,
                         if done || running { ACCENT } else { MUTED }
                     )
@@ -984,25 +1461,46 @@ fn processing<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         );
     }
     if let Some(message) = &job.message {
-        details = details.push(notice(message, false));
+        details = details.push(notice(app.tr(message), false));
     }
+    let can_control = !app.busy && !pending;
     let mut controls = row![Space::with_width(Fill)].spacing(8);
     if job.cleanup == Cleanup::Pending {
         controls = controls.push(command(
-            "Xác minh phiên đã dừng",
-            (!app.busy).then_some(Message::Act(Action::Reconcile)),
+            if pending {
+                app.tr("Đang xác minh…")
+            } else {
+                app.tr("Xác minh phiên đã dừng")
+            },
+            can_control.then_some(Message::Act(Action::Reconcile)),
             Button::Primary,
+        ));
+    } else if job.status == Status::Queued {
+        controls = controls.push(command(
+            app.tr("Bỏ khỏi hàng đợi"),
+            can_control.then_some(Message::DequeueJob(job.id.clone())),
+            Button::Secondary,
         ));
     } else if matches!(job.status, Status::Interrupted | Status::Paused) {
         controls = controls.push(command(
-            "Tiếp tục từ checkpoint",
-            (!app.busy).then_some(Message::Act(Action::Resume)),
+            if pending {
+                app.tr("Đang kết nối lại…")
+            } else {
+                app.tr("Tiếp tục từ checkpoint")
+            },
+            can_control.then_some(Message::Act(Action::Resume)),
             Button::Primary,
         ));
     } else if job.status == Status::Running {
         controls = controls.push(command(
-            "Tạm dừng",
-            (!app.busy).then_some(Message::Act(Action::Pause)),
+            if pending && completed == 0 {
+                app.tr("Đang khởi tạo…")
+            } else if pending {
+                app.tr("Đang xử lý…")
+            } else {
+                app.tr("Tạm dừng")
+            },
+            can_control.then_some(Message::Act(Action::Pause)),
             Button::Secondary,
         ));
     }
@@ -1011,32 +1509,54 @@ fn processing<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         Status::Running | Status::Paused | Status::Interrupted
     ) {
         controls = controls.push(command(
-            "Hủy tác vụ",
-            (!app.busy).then_some(Message::Cancel),
+            app.tr("Hủy tác vụ"),
+            can_control.then_some(Message::Cancel),
             Button::Secondary,
         ));
     }
     let summary = card(
         column![
             title(
-                "Đã lưu trên thiết bị",
+                app.tr("Đã lưu trên thiết bị"),
                 completed
                     .checked_sub(1)
-                    .map(|index| format!("Đã lưu đến bước {completed} · {}", state::STEPS[index]))
-                    .unwrap_or_else(|| "Chưa có checkpoint.".into())
+                    .map(|index| app.tr_args(
+                        "Đã lưu đến bước {0} · {1}",
+                        &[&completed, &app.tr(state::STEPS[index])]
+                    ))
+                    .unwrap_or_else(|| app.tr("Chưa có checkpoint.").into())
             ),
             horizontal_rule(1),
-            label("Phiên xử lý · Colab mô phỏng", 12, TEXT),
-            label("CU đã dùng · 0 CU", 12, ACCENT),
             label(
-                format!(
-                    "Giới hạn · {} phút / {} CU",
-                    job.settings.max_minutes, job.settings.max_cu
+                app.tr_args(
+                    "Phiên xử lý · {0}",
+                    &[&app.tr(app
+                        .health
+                        .as_ref()
+                        .map(|health| health.provider.as_str())
+                        .unwrap_or(app.tr("Colab mô phỏng")))]
+                ),
+                12,
+                TEXT,
+            ),
+            label(
+                if app.live_provider() {
+                    app.tr("Môi trường · Google Colab GPU")
+                } else {
+                    app.tr("CU đã dùng · 0 CU")
+                },
+                12,
+                ACCENT,
+            ),
+            label(
+                app.tr_args(
+                    "Giới hạn · {0} phút / {1} CU",
+                    &[&job.settings.max_minutes, &job.settings.max_cu]
                 ),
                 12,
                 MUTED
             ),
-            label("Google Drive đã tắt", 12, MUTED)
+            label(app.tr("Google Drive đã tắt"), 12, MUTED)
         ]
         .spacing(10),
     )
@@ -1097,9 +1617,9 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
                     .align_y(alignment::Vertical::Center),
                 container(command(
                     if app.loading_player {
-                        "Đang mở…"
+                        app.tr("Đang mở…")
                     } else {
-                        "▶  Phát video mẫu"
+                        app.tr("▶  Phát video mẫu")
                     },
                     (!app.loading_player).then_some(Message::Play),
                     Button::Secondary
@@ -1108,10 +1628,18 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
                 .center_y(height)
                 .padding([0, 28])
                 .align_x(alignment::Horizontal::Right),
-                container(badge("●  NGUỒN · EN", ACCENT, color!(0x182130)))
-                    .align_x(alignment::Horizontal::Right)
-                    .width(Fill)
-                    .padding(13),
+                container(badge(
+                    format!(
+                        "●  {} · {}",
+                        app.tr("Nguồn"),
+                        job.settings.source_lang.code()
+                    ),
+                    ACCENT,
+                    color!(0x182130)
+                ))
+                .align_x(alignment::Horizontal::Right)
+                .width(Fill)
+                .padding(13),
             ]
             .into()
         } else {
@@ -1119,19 +1647,23 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
                 column![
                     bold(if job.media.video { "▣" } else { "♪" }, 32, ACCENT),
                     label(
-                        if job.media.video {
-                            "Video nguồn · EN"
-                        } else {
-                            "Track âm thanh · EN"
-                        },
+                        format!(
+                            "{} · {}",
+                            if job.media.video {
+                                app.tr("Video nguồn")
+                            } else {
+                                app.tr("Track âm thanh")
+                            },
+                            job.settings.source_lang.code()
+                        ),
                         12,
                         MUTED
                     ),
                     command(
                         if app.loading_player {
-                            "Đang mở…"
+                            app.tr("Đang mở…")
                         } else {
-                            "▶  Phát"
+                            app.tr("▶  Phát")
                         },
                         (!app.loading_player).then_some(Message::Play),
                         Button::Secondary
@@ -1146,16 +1678,15 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
             .into()
         };
     let video_with_caption: Ui<'a> = if app.captions {
-        let caption = job
-            .segments
-            .iter()
-            .find(|seg| (seg.start_ms..seg.end_ms).contains(&(app.position as u64)));
+        let caption = localizer_core::export::subtitle_cues(job)
+            .into_iter()
+            .find(|cue| (cue.start_ms..cue.end_ms).contains(&(app.position as u64)));
         if let Some(caption) = caption {
             stack![
                 media,
                 container(
-                    container(label(translation(caption), 13, TEXT))
-                        .padding([7, 11])
+                    container(label(caption.text, 13, TEXT).align_x(alignment::Horizontal::Center))
+                        .padding([7, 13])
                         .max_width(685)
                         .style(|_| painted(color!(0x14171e), LINE, 6.0))
                 )
@@ -1206,9 +1737,9 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         ),
         command(
             if app.player.as_ref().is_some_and(|player| player.muted()) {
-                "Bật tiếng"
+                app.tr("Bật tiếng")
             } else {
-                "Tắt tiếng"
+                app.tr("Tắt tiếng")
             },
             app.player.is_some().then_some(Message::Mute),
             Button::Flat
@@ -1223,9 +1754,9 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         ),
         action(
             if app.fullscreen {
-                "Thu nhỏ"
+                app.tr("Thu nhỏ")
             } else {
-                "Toàn màn hình"
+                app.tr("Toàn màn hình")
             },
             Message::Fullscreen,
             Button::Flat
@@ -1243,7 +1774,7 @@ fn source_readout(app: &App) -> Option<Ui<'_>> {
         card(
             column![
                 bold(
-                    format!("NGUỒN TIẾNG ANH · {}", clock(seg.start_ms)),
+                    format!("{} · {}", app.tr("Nguồn"), clock(seg.start_ms)),
                     10,
                     MUTED
                 ),
@@ -1261,19 +1792,22 @@ fn right_review<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
     let reviewed = job.findings.len() - warnings;
     let mut qa = column![
         row![
-            title("Kiểm tra chất lượng", "Đối chiếu với nội dung gốc"),
+            title(
+                app.tr("Kiểm tra chất lượng"),
+                app.tr("Đối chiếu với nội dung gốc")
+            ),
             Space::with_width(Fill),
             badge(warnings.to_string(), AMBER, DARK_AMBER)
         ],
         row![
-            label("Đã rà soát", 11, MUTED),
+            label(app.tr("Đã rà soát"), 11, MUTED),
             Space::with_width(Fill),
             bold(format!("{reviewed} / {}", job.findings.len()), 11, TEXT)
         ],
         progress_bar(0.0..=job.findings.len().max(1) as f32, reviewed as f32).height(5),
         row![
             action(
-                format!("Cần xử lý  {warnings}"),
+                app.tr_args("Cần xử lý  {0}", &[&warnings]),
                 Message::Resolved(false),
                 if app.resolved {
                     Button::Flat
@@ -1282,7 +1816,7 @@ fn right_review<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
                 }
             ),
             action(
-                "Tất cả",
+                app.tr("Tất cả"),
                 Message::Resolved(true),
                 if app.resolved {
                     Button::Secondary
@@ -1319,10 +1853,10 @@ fn right_review<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
             column![
                 row![
                     bold(if seg.reviewed { "✓" } else { "⊙" }, 13, foreground),
-                    bold(&finding.title, 12, TEXT)
+                    bold(app.tr(&finding.title), 12, TEXT)
                 ]
                 .spacing(7),
-                label(&finding.detail, 11, MUTED),
+                label(app.tr(&finding.detail), 11, MUTED),
                 badge(
                     clock(seg.start_ms),
                     foreground,
@@ -1349,10 +1883,10 @@ fn right_review<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         qa = qa.push(item);
     }
     if !seen {
-        qa = qa.push(notice("Đã xử lý tất cả cảnh báo.", false));
+        qa = qa.push(notice(app.tr("Đã xử lý tất cả cảnh báo."), false));
     }
     let mut glossary = column![
-        title("Từ điển dự án", &job.settings.domain),
+        title(app.tr("Từ điển dự án"), app.tr(&job.settings.domain)),
         horizontal_rule(1)
     ]
     .spacing(9);
@@ -1360,7 +1894,7 @@ fn right_review<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         glossary = glossary.push(label(line, 11, ACCENT));
     }
     if job.settings.glossary.trim().is_empty() {
-        glossary = glossary.push(label("Chưa có thuật ngữ.", 11, MUTED));
+        glossary = glossary.push(label(app.tr("Chưa có thuật ngữ."), 11, MUTED));
     }
     let mut panel = column![card(qa).padding(14), card(glossary).padding(14)].spacing(13);
     if app.layer == Layer::Translation {
@@ -1398,14 +1932,18 @@ fn transcript<'a>(app: &'a App, job: &'a Job, compact: bool) -> Ui<'a> {
         };
         let mut copy = column![label(body, 12, TEXT)].spacing(7).width(Fill);
         if active && compact && app.layer == Layer::Translation {
-            copy = copy.push(label(format!("EN · {}", segment.source), 11, MUTED));
+            copy = copy.push(label(
+                format!("{} · {}", job.settings.source_lang.code(), segment.source),
+                11,
+                MUTED,
+            ));
         }
         if app.layer == Layer::Rewrite {
             if let Some(addition) = &segment.addition {
                 copy = copy.push(
                     container(
                         column![
-                            bold("Giải thích bổ sung", 11, color!(0xd3bbf5)),
+                            bold(app.tr("Giải thích bổ sung"), 11, color!(0xd3bbf5)),
                             label(addition, 11, MUTED)
                         ]
                         .spacing(5),
@@ -1423,14 +1961,14 @@ fn transcript<'a>(app: &'a App, job: &'a Job, compact: bool) -> Ui<'a> {
                 .find(|finding| finding.segment_id == segment.id);
             let mut actions = row![].spacing(7).align_y(alignment::Vertical::Center);
             if segment.edited_translation.is_some() {
-                actions = actions.push(badge("Đã chỉnh sửa", ACCENT, DARK_GREEN));
+                actions = actions.push(badge(app.tr("Đã chỉnh sửa"), ACCENT, DARK_GREEN));
             }
             if let Some(finding) = finding {
                 actions = actions.push(badge(
                     if segment.reviewed {
-                        "Đã rà soát"
+                        app.tr("Đã rà soát")
                     } else {
-                        &finding.title
+                        app.tr(&finding.title)
                     },
                     if segment.reviewed { ACCENT } else { AMBER },
                     if segment.reviewed {
@@ -1441,16 +1979,16 @@ fn transcript<'a>(app: &'a App, job: &'a Job, compact: bool) -> Ui<'a> {
                 ));
             }
             actions = actions.push(command(
-                "Sửa bản dịch",
+                app.tr("Sửa bản dịch"),
                 (!app.busy).then_some(Message::Edit),
                 Button::Flat,
             ));
             if finding.is_some() {
                 actions = actions.push(command(
                     if segment.reviewed {
-                        "Mở lại cảnh báo"
+                        app.tr("Mở lại cảnh báo")
                     } else {
-                        "✓  Đã rà soát"
+                        app.tr("✓  Đã rà soát")
                     },
                     (!app.busy).then_some(Message::Mark),
                     Button::Selected,
@@ -1486,12 +2024,26 @@ fn transcript<'a>(app: &'a App, job: &'a Job, compact: bool) -> Ui<'a> {
         );
     }
     if !matched {
-        records = records.push(label("Không tìm thấy đoạn phù hợp.", 12, MUTED));
+        records = records.push(label(app.tr("Không tìm thấy đoạn phù hợp."), 12, MUTED));
     }
     let tabs = [
-        (Layer::Source, "EN  Transcript"),
-        (Layer::Translation, "VI  Bản dịch sát nghĩa"),
-        (Layer::Rewrite, "◇  Bài giảng biên tập"),
+        (
+            Layer::Source,
+            format!(
+                "{}  {}",
+                job.settings.source_lang.code(),
+                app.tr("Bản chép lời")
+            ),
+        ),
+        (
+            Layer::Translation,
+            format!(
+                "{}  {}",
+                job.settings.target_lang.code(),
+                app.tr("Bản dịch sát nghĩa")
+            ),
+        ),
+        (Layer::Rewrite, app.tr("Bài giảng biên tập").to_owned()),
     ]
     .into_iter()
     .fold(row![].spacing(7), |tabs, (layer, label)| {
@@ -1509,11 +2061,16 @@ fn transcript<'a>(app: &'a App, job: &'a Job, compact: bool) -> Ui<'a> {
         column![
             row![
                 title(
-                    "Nội dung bài giảng",
-                    format!("{} đoạn theo dòng thời gian", job.segments.len())
+                    app.tr("Nội dung bài giảng"),
+                    app.tr_args("{0} đoạn theo dòng thời gian", &[&job.segments.len()])
                 ),
                 Space::with_width(Fill),
-                input("Tìm đoạn…", &app.review_search, Message::ReviewSearch).width(146)
+                input(
+                    app.tr("Tìm đoạn…"),
+                    &app.review_search,
+                    Message::ReviewSearch
+                )
+                .width(146)
             ]
             .align_y(alignment::Vertical::Center),
             tabs,
@@ -1538,9 +2095,9 @@ fn review<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
     if job.cleanup == Cleanup::Pending {
         items = items.push(
             row![
-                notice("Đang xác minh Colab đã dừng.", false),
+                notice(app.tr("Đang xác minh Colab đã dừng."), false),
                 command(
-                    "Xác minh phiên",
+                    app.tr("Xác minh phiên"),
                     (!app.busy).then_some(Message::Act(Action::Reconcile)),
                     Button::Secondary
                 )
@@ -1557,12 +2114,26 @@ fn review<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
     }
 }
 
+fn language_pair(app: &App, settings: &Settings) -> String {
+    format!(
+        "{} → {}",
+        source_label(app, settings.source_lang),
+        settings.target_lang.label()
+    )
+}
+
 fn detail<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
     let subtitle = format!(
-        "{}  ·  Tiếng Anh → Tiếng Việt{}",
+        "{}  ·  {}{}",
         clock(job.media.duration_ms),
+        language_pair(
+            app,
+            app.draft
+                .as_ref()
+                .map_or(&job.settings, |draft| &draft.settings)
+        ),
         if state::is_sample(job) {
-            "  ·  Dự án mẫu"
+            app.tr("  ·  Dự án mẫu")
         } else {
             ""
         }
@@ -1570,25 +2141,36 @@ fn detail<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
     let mut header = row![
         badge("▣", ACCENT, DARK_GREEN),
         column![
-            row![bold(&job.settings.title, 35, TEXT), status(job)]
+            bold(&job.settings.title, 28, TEXT),
+            row![status(app, job), label(subtitle, 12, MUTED)]
                 .spacing(10)
                 .align_y(alignment::Vertical::Center),
-            label(subtitle, 12, MUTED)
         ]
-        .spacing(5),
-        Space::with_width(Fill)
+        .spacing(6)
+        .width(Fill),
     ]
-    .spacing(10)
+    .spacing(12)
     .align_y(alignment::Vertical::Center);
+    if app.can_delete(job) {
+        header = header.push(command(
+            app.tr("✕  Xóa phiên"),
+            (!app.busy).then_some(Message::RequestDelete(job.id.clone())),
+            Button::Danger,
+        ));
+    }
     if matches!(job.status, Status::Review | Status::Completed) {
         if job.status == Status::Review && count_warnings(job) == 0 {
             header = header.push(command(
-                "Hoàn tất rà soát",
+                app.tr("Hoàn tất rà soát"),
                 (!app.busy).then_some(Message::Act(Action::Approve)),
                 Button::Secondary,
             ));
         }
-        header = header.push(action("↓  Xuất kết quả", Message::Export, Button::Primary));
+        header = header.push(action(
+            app.tr("↓  Xuất kết quả"),
+            Message::Export,
+            Button::Primary,
+        ));
     }
     let contents = match job.status {
         Status::Draft => app
@@ -1601,7 +2183,11 @@ fn detail<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
     };
     column![
         row![
-            action("←  Dự án", Message::Go(Page::Projects), Button::Flat),
+            action(
+                app.tr("←  Dự án"),
+                Message::Go(Page::Projects),
+                Button::Flat
+            ),
             label("›", 13, MUTED),
             label(&job.settings.title, 11, MUTED)
         ]
@@ -1616,47 +2202,338 @@ fn detail<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
 
 fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
     let (name, description, body): (&str, &str, Ui<'a>) = match modal {
-        Modal::Import => (
-            "Nhập video hoặc âm thanh",
-            "Chọn tệp nguồn để tạo tác vụ bản địa hóa.",
-            container(
-                column![
-                    bold("↑", 28, ACCENT),
-                    bold(
-                        if app.busy {
-                            "Đang đọc tệp…"
-                        } else {
-                            "Kéo và thả tệp tại đây"
-                        },
-                        16,
-                        TEXT
-                    ),
-                    label("MP4, MOV, MKV, WebM, MP3, WAV và FLAC", 11, MUTED),
+        Modal::Import {
+            youtube_url,
+            probing,
+            playlist,
+            selected_ids,
+        } => {
+            let yt_ready = app.health.as_ref().is_some_and(|health| health.yt_dlp);
+            let mut body = column![
+                container(
+                    column![
+                        bold(
+                            if app.busy {
+                                app.tr("Đang đọc tệp…")
+                            } else {
+                                app.tr("Nhập 1 hoặc nhiều tệp từ máy")
+                            },
+                            14,
+                            TEXT
+                        ),
+                        label(
+                            app.tr("MP4, MOV, MKV, WebM, MP3, WAV và FLAC · hỗ trợ chọn nhiều tệp cùng lúc"),
+                            11,
+                            MUTED
+                        ),
+                        command(
+                            app.tr("Chọn tệp trên máy"),
+                            (app.health.is_some() && !app.busy).then_some(Message::PickMedia),
+                            Button::Primary
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_x(alignment::Horizontal::Center),
+                )
+                .center_x(Fill)
+                .width(Fill)
+                .padding([16, 12])
+                .style(|_| painted(DARK_GREEN, color!(0x445638), 9.0)),
+                horizontal_rule(1),
+                title(
+                    app.tr("Nhập từ YouTube (video lẻ hoặc danh sách phát)"),
+                    if yt_ready {
+                        app.tr("Dán link video hoặc playlist YouTube để chọn và tải nối tiếp trong nền.")
+                    } else {
+                        app.tr("Cài yt-dlp trên máy để nhập video / danh sách phát từ YouTube.")
+                    }
+                ),
+                row![
+                    input(
+                        "https://www.youtube.com/playlist?list=...",
+                        youtube_url,
+                        Message::YoutubeUrl
+                    )
+                    .width(Fill),
                     command(
-                        "Chọn tệp trên máy",
-                        (app.health.is_some() && !app.busy).then_some(Message::PickMedia),
-                        Button::Primary
+                        if *probing {
+                            app.tr("Đang đọc…")
+                        } else {
+                            app.tr("Lấy danh sách")
+                        },
+                        (yt_ready && !*probing && !app.busy && !youtube_url.trim().is_empty())
+                            .then_some(Message::ProbeYoutube),
+                        Button::Secondary
                     ),
-                    label("Tệp gốc được giữ trên thiết bị.", 11, MUTED)
                 ]
-                .spacing(9)
-                .align_x(alignment::Horizontal::Center),
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+            ]
+            .spacing(12);
+
+            if let Some(playlist) = playlist {
+                let total = playlist.entries.len();
+                let selected_count = selected_ids.len();
+                let all_selected = selected_count == total && total > 0;
+                body = body.push(
+                    row![
+                        title(
+                            &playlist.title,
+                            app.tr_args("Đã chọn {0} / {1} video", &[&selected_count, &total])
+                        )
+                        .width(Fill),
+                        action(
+                            if all_selected {
+                                app.tr("Bỏ chọn tất cả")
+                            } else {
+                                app.tr("Chọn tất cả")
+                            },
+                            Message::ToggleAllYoutube,
+                            Button::Flat
+                        ),
+                    ]
+                    .align_y(alignment::Vertical::Center),
+                );
+                let mut list = column![].spacing(6).width(Fill);
+                for entry in &playlist.entries {
+                    let checked = selected_ids.contains(&entry.id);
+                    let dur = entry.duration_ms.map(clock).unwrap_or_else(|| "—".into());
+                    let id = entry.id.clone();
+                    list = list.push(
+                        card(
+                            row![
+                                checkbox(
+                                    format!("{:02}. {}", entry.index, entry.title),
+                                    checked
+                                )
+                                .size(16)
+                                .text_size(12)
+                                .text_shaping(text::Shaping::Advanced)                                .on_toggle(move |_| Message::ToggleYoutubeItem(id.clone()))
+                                .width(Fill),
+                                label(dur, 11, MUTED).wrapping(text::Wrapping::None),
+                            ]
+                            .spacing(8)
+                            .align_y(alignment::Vertical::Center),
+                        )
+                        .padding([7, 10]),
+                    );
+                }
+                body = body.push(scrolled(list).width(Fill).height(Length::Fixed(220.0)));
+                body = body.push(
+                    row![
+                        Space::with_width(Fill),
+                        command(
+                            app.tr_args("⬇  Tải & nhập {0} video", &[&selected_count]),
+                            (selected_count > 0 && !app.busy)
+                                .then_some(Message::StartYoutubeImport),
+                            Button::Primary
+                        )
+                    ]
+                    .spacing(8),
+                );
+            }
+            (
+                app.tr("Nhập video hoặc danh sách phát YouTube"),
+                app.tr("Chọn tệp từ máy hoặc dán đường dẫn YouTube để tải về cục bộ."),
+                body.into(),
             )
-            .center_x(Fill)
-            .padding([22, 10])
-            .style(|_| painted(DARK_GREEN, color!(0x445638), 9.0))
-            .into(),
-        ),
+        }
+        Modal::Batch(draft) => {
+            let live = app.live_provider();
+            let eligible = app.batch_eligible_jobs();
+            let total = eligible.len();
+            let selected_count = draft.selected_ids.len();
+            let all_selected = selected_count == total && total > 0;
+            let restricted = matches!(draft.privacy, Privacy::Restricted);
+            let valid = draft.validated().is_some();
+
+            let mut list = column![].spacing(6).width(Fill);
+            for job in eligible {
+                let checked = draft.selected_ids.contains(&job.id);
+                let id = job.id.clone();
+                list = list.push(
+                    card(
+                        row![
+                            checkbox(job.settings.title.clone(), checked)
+                                .size(16)
+                                .text_size(12)
+                                .text_shaping(text::Shaping::Advanced)                                .on_toggle(move |_| Message::ToggleBatchJob(id.clone()))
+                                .width(Fill),
+                            label(clock(job.media.duration_ms), 11, MUTED)
+                                .wrapping(text::Wrapping::None),
+                            status(app, job),
+                        ]
+                        .spacing(8)
+                        .align_y(alignment::Vertical::Center),
+                    )
+                    .padding([7, 10]),
+                );
+            }
+
+            let mut body = column![
+                row![
+                    title(
+                        app.tr("Chọn video đưa vào hàng đợi"),
+                        app.tr_args("Đã chọn {0} / {1} video · tự động chạy lần lượt trong nền", &[&selected_count, &total])
+                    )
+                    .width(Fill),
+                    action(
+                        if all_selected {
+                            app.tr("Bỏ chọn tất cả")
+                        } else {
+                            app.tr("Chọn tất cả")
+                        },
+                        Message::ToggleAllBatchJobs,
+                        Button::Flat
+                    ),
+                ]
+                .align_y(alignment::Vertical::Center),
+                scrolled(list).width(Fill).height(Length::Fixed(185.0)),
+                horizontal_rule(1),
+                language_fields(
+                    app,
+                    app.tr("Ngôn ngữ đầu vào"),
+                    app.tr("Ngôn ngữ đầu ra"),
+                    draft.source_lang,
+                    draft.target_lang,
+                    |value| Message::BatchField(DraftField::SourceLanguage(value)),
+                    |value| Message::BatchField(DraftField::TargetLanguage(value)),
+                ),
+                row![
+                    field(
+                        app.tr("Chủ đề dùng chung"),
+                        context_picker(app, &state::DOMAINS, &draft.domain, |value| Message::BatchField(DraftField::Domain(value)))
+                    ),
+                    field(
+                        app.tr("Đối tượng học"),
+                        context_picker(app, &state::AUDIENCES, &draft.audience, |value| Message::BatchField(DraftField::Audience(value)))
+                    ),
+                ]
+                .spacing(10),
+                field(
+                    app.tr("Chất lượng xử lý"),
+                    row![
+                        action(
+                            app.tr("Tiết kiệm"),
+                            Message::BatchField(DraftField::Profile(Profile::Economy)),
+                            if matches!(draft.profile, Profile::Economy) {
+                                Button::Selected
+                            } else {
+                                Button::Secondary
+                            }
+                        ),
+                        action(
+                            app.tr("Cân bằng"),
+                            Message::BatchField(DraftField::Profile(Profile::Balanced)),
+                            if matches!(draft.profile, Profile::Balanced) {
+                                Button::Selected
+                            } else {
+                                Button::Secondary
+                            }
+                        ),
+                        action(
+                            app.tr("Chuyên sâu"),
+                            Message::BatchField(DraftField::Profile(Profile::Expert)),
+                            if matches!(draft.profile, Profile::Expert) {
+                                Button::Selected
+                            } else {
+                                Button::Secondary
+                            }
+                        ),
+                    ]
+                    .spacing(7),
+                ),
+                row![
+                    field(
+                        app.tr("Phút tối đa / video"),
+                        input("60", &draft.minutes, |value| {
+                            Message::BatchField(DraftField::Minutes(value))
+                        })
+                    ),
+                    field(
+                        app.tr("Ngân sách CU / video"),
+                        input("5", &draft.budget, |value| {
+                            Message::BatchField(DraftField::Budget(value))
+                        })
+                    ),
+                ]
+                .spacing(10),
+                action(
+                    app.tr("⌄  Từ điển thuật ngữ dùng chung"),
+                    Message::BatchAdvanced,
+                    Button::Flat,
+                ),
+            ]
+            .spacing(10);
+
+            if draft.advanced {
+                body = body.push(field(
+                    app.tr("Từ điển dùng chung cho cả batch"),
+                    text_editor(&draft.glossary)
+                        .placeholder(app.tr("machine learning → học máy"))
+                        .height(80)
+                        .padding(8)
+                        .size(12)
+                        .on_action(Message::BatchGlossary),
+                ));
+            }
+            if restricted {
+                body = body.push(notice(
+                    app.tr("Dữ liệu hạn chế không được phép chạy hàng loạt trên Colab."),
+                    true,
+                ));
+            }
+            body = body
+                .push(
+                    checkbox(
+                        if live {
+                            app.tr("Tôi đồng ý gửi âm thanh các video đã chọn lên Google Colab để xử lý nối tiếp.")
+                        } else {
+                            app.tr("Tôi đồng ý chạy mô phỏng nối tiếp các video đã chọn.")
+                        },
+                        draft.consent,
+                    )
+                    .size(16)
+                    .text_shaping(text::Shaping::Advanced)                    .on_toggle(|value| Message::BatchField(DraftField::Consent(value))),
+                )
+                .push(
+                    row![
+                        Space::with_width(Fill),
+                        command(
+                            app.tr("Đóng"),
+                            (!app.busy).then_some(Message::Close),
+                            Button::Secondary
+                        ),
+                        command(
+                            if app.busy {
+                                app.tr("Đang xếp hàng đợi…").into()
+                            } else if live {
+                                app.tr_args("▶  Chạy batch trên Colab ({0}) →", &[&selected_count])
+                            } else {
+                                app.tr_args("▶  Chạy batch mô phỏng ({0}) →", &[&selected_count])
+                            },
+                            (valid && !app.busy).then_some(Message::StartBatch),
+                            Button::Primary
+                        )
+                    ]
+                    .spacing(8),
+                );
+            (
+                app.tr("Chạy hàng loạt (Batch)"),
+                app.tr("Cấu hình một lần và tự động xử lý lần lượt từng video trong nền."),
+                body.into(),
+            )
+        }
         Modal::Help => (
-            "Trợ giúp Framewise",
-            "Phím tắt và thao tác để rà soát một bài giảng.",
+            app.tr("Trợ giúp Framewise"),
+            app.tr("Phím tắt và thao tác để rà soát một bài giảng."),
             column![
-                label("Ctrl + O  ·  Mở hộp thoại nhập media", 13, TEXT),
-                label("Esc  ·  Đóng hộp thoại", 13, TEXT),
-                label("F11  ·  Chuyển chế độ toàn màn hình", 13, TEXT),
-                label("Alt + 1 / 2 / 3  ·  Chuyển lớp nội dung", 13, TEXT),
+                label(app.tr("Ctrl + O  ·  Mở hộp thoại nhập media"), 13, TEXT),
+                label(app.tr("Esc  ·  Đóng hộp thoại"), 13, TEXT),
+                label(app.tr("F11  ·  Chuyển chế độ toàn màn hình"), 13, TEXT),
+                label(app.tr("Alt + 1 / 2 / 3  ·  Chuyển lớp nội dung"), 13, TEXT),
                 label(
-                    "Chọn mốc thời gian hoặc cảnh báo để đi tới đoạn liên quan.",
+                    app.tr("Chọn mốc thời gian hoặc cảnh báo để đi tới đoạn liên quan."),
                     12,
                     MUTED
                 )
@@ -1665,14 +2542,37 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
             .into(),
         ),
         Modal::Cancel => (
-            "Hủy tác vụ?",
-            "Checkpoint đã lưu vẫn nằm trong tác vụ này.",
+            app.tr("Hủy tác vụ?"),
+            app.tr("Checkpoint đã lưu vẫn nằm trong tác vụ này."),
             row![
                 Space::with_width(Fill),
-                action("Quay lại", Message::Close, Button::Secondary),
-                action("Hủy tác vụ", Message::Act(Action::Cancel), Button::Danger)
+                action(app.tr("Quay lại"), Message::Close, Button::Secondary),
+                action(app.tr("Hủy tác vụ"), Message::Act(Action::Cancel), Button::Danger)
             ]
             .spacing(9)
+            .into(),
+        ),
+        Modal::Delete { id, title: name } => (
+            app.tr("Xóa phiên này?"),
+            app.tr("Tệp video/âm thanh gốc trên máy vẫn được giữ nguyên."),
+            column![
+                label(
+                    app.tr_args("Xóa “{0}” khỏi Framewise? Bản dịch, checkpoint và dữ liệu âm thanh tạm của phiên này sẽ bị xóa vĩnh viễn.", &[&name]),
+                    12,
+                    MUTED
+                ),
+                row![
+                    Space::with_width(Fill),
+                    command(app.tr("Quay lại"), (!app.busy).then_some(Message::Close), Button::Secondary),
+                    command(
+                        if app.busy { app.tr("Đang xóa…") } else { app.tr("Xóa vĩnh viễn") },
+                        (!app.busy).then_some(Message::ConfirmDelete(id.clone())),
+                        Button::Danger
+                    )
+                ]
+                .spacing(9)
+            ]
+            .spacing(12)
             .into(),
         ),
         Modal::Editor {
@@ -1686,29 +2586,29 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                 .map(|seg| seg.source.as_str())
                 .unwrap_or("");
             (
-                "Chỉnh sửa bản dịch",
-                "Nội dung nguồn và bản dịch mô phỏng được lưu riêng.",
+                app.tr("Chỉnh sửa bản dịch"),
+                app.tr("Nội dung nguồn và bản dịch AI gốc được lưu riêng."),
                 column![
                     card(
-                        column![bold("Nguồn tiếng Anh", 12, TEXT), label(source, 12, MUTED)]
+                        column![bold(app.tr("Nguồn"), 12, TEXT), label(source, 12, MUTED)]
                             .spacing(6)
                     )
                     .padding(11),
                     field(
-                        "Bản dịch tiếng Việt",
+                        app.tr("Bản dịch"),
                         text_editor(translation)
                             .height(135)
                             .padding(10)
                             .size(13)
                             .on_action(Message::EditText)
                     ),
-                    checkbox("Đánh dấu đoạn này đã rà soát", *reviewed)
-                        .on_toggle(Message::EditVerified),
+                    checkbox(app.tr("Đánh dấu đoạn này đã rà soát"), *reviewed)
+                        .text_shaping(text::Shaping::Advanced)                        .on_toggle(Message::EditVerified),
                     row![
                         Space::with_width(Fill),
-                        action("Đóng", Message::Close, Button::Secondary),
+                        action(app.tr("Đóng"), Message::Close, Button::Secondary),
                         command(
-                            "✓  Lưu bản dịch",
+                            app.tr("✓  Lưu bản dịch"),
                             (!app.busy && !translation.text().trim().is_empty())
                                 .then_some(Message::SaveEdit),
                             Button::Primary
@@ -1726,7 +2626,7 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                 (ExportFormat::Vtt, "WebVTT"),
                 (ExportFormat::Markdown, "Markdown"),
                 (ExportFormat::Json, "JSON"),
-                (ExportFormat::Narration, "Kịch bản"),
+                (ExportFormat::Narration, app.tr("Kịch bản")),
             ];
             let buttons = formats
                 .into_iter()
@@ -1745,7 +2645,10 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
             if let Some(job) = app.job() {
                 let remaining = count_warnings(job);
                 if remaining > 0 {
-                    body = body.push(notice(format!("Còn {remaining} cảnh báo chưa xử lý. Bạn vẫn có thể xuất tệp mô phỏng."), false));
+                    body = body.push(notice(
+                        app.tr_args("Còn {0} cảnh báo chưa xử lý. Bạn vẫn có thể xuất tệp.", &[&remaining]),
+                        false,
+                    ));
                 }
             }
             body = body.push(buttons);
@@ -1763,14 +2666,14 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                     .padding(10),
                 );
             } else {
-                body = body.push(label("Đang tạo bản xem trước…", 12, MUTED));
+                body = body.push(label(app.tr("Đang tạo bản xem trước…"), 12, MUTED));
             }
             body = body.push(
                 row![
                     Space::with_width(Fill),
-                    action("Đóng", Message::Close, Button::Secondary),
+                    action(app.tr("Đóng"), Message::Close, Button::Secondary),
                     command(
-                        "↓  Chọn thư mục và lưu",
+                        app.tr("↓  Chọn thư mục và lưu"),
                         (preview.is_some() && !app.busy).then_some(Message::SaveExport),
                         Button::Primary
                     )
@@ -1778,8 +2681,8 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                 .spacing(8),
             );
             (
-                "Xuất kết quả",
-                "Chọn định dạng và kiểm tra nội dung trước khi lưu.",
+                app.tr("Xuất kết quả"),
+                app.tr("Chọn định dạng và kiểm tra nội dung trước khi lưu."),
                 body.into(),
             )
         }
@@ -1795,12 +2698,18 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
     ]
     .spacing(15);
     if let Some((message, error)) = &app.notice {
-        content = content.push(notice(message, *error));
+        content = content.push(notice(app.tr(message), *error));
     }
     let sheet = card(content)
         .max_width(
-            if matches!(modal, Modal::Editor { .. } | Modal::Export { .. }) {
-                645
+            if matches!(
+                modal,
+                Modal::Editor { .. }
+                    | Modal::Export { .. }
+                    | Modal::Import { .. }
+                    | Modal::Batch(_)
+            ) {
+                660
             } else {
                 465
             },
@@ -1832,7 +2741,7 @@ pub fn render(app: &App) -> Ui<'_> {
         }
     }
     let page = if app.loading {
-        label("Đang mở không gian làm việc…", 14, MUTED).into()
+        label(app.tr("Đang mở không gian làm việc…"), 14, MUTED).into()
     } else {
         match app.page {
             Page::Projects => project_list(app, false),
@@ -1850,7 +2759,7 @@ pub fn render(app: &App) -> Ui<'_> {
         if let Some((message, error)) = &app.notice {
             content = content.push(
                 row![
-                    notice(message, *error),
+                    notice(app.tr(message), *error),
                     action("×", Message::Close, Button::Flat)
                 ]
                 .spacing(7),
@@ -1858,11 +2767,16 @@ pub fn render(app: &App) -> Ui<'_> {
         }
     }
     content = content.push(page);
-    let main = column![
-        topbar(app),
-        scrolled(container(content).padding([20, 27]).width(Fill)).height(Fill)
-    ]
-    .width(Fill);
+    let mut main = column![topbar(app)].width(Fill);
+    if let Some((title_text, current, total)) = &app.yt_active {
+        main = main.push(youtube_bar(app, title_text, *current, *total));
+    }
+    if let Some(running) = app.running_job().filter(|running| {
+        app.page != Page::Detail || app.selected.as_deref() != Some(running.id.as_str())
+    }) {
+        main = main.push(background_bar(app, running));
+    }
+    main = main.push(scrolled(container(content).padding([20, 27]).width(Fill)).height(Fill));
     let shell = if app.size.width >= 900.0 || app.nav_open {
         row![rail(app), main]
     } else {
