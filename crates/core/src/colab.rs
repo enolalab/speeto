@@ -10,6 +10,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const WORKER_SCRIPT: &str = include_str!("colab_worker.py");
+const DEFAULT_ASR_MODEL: &str = "large-v3-turbo";
+const DEFAULT_LLM_MODEL: &str = "google/gemma-4-12B-it";
+const DEFAULT_DRIVE_DIR: &str = "/content/drive/MyDrive/Framewise";
 
 #[derive(Clone, Debug)]
 pub struct ColabConfig {
@@ -18,6 +21,8 @@ pub struct ColabConfig {
     pub session_config: Option<PathBuf>,
     pub asr_model: String,
     pub llm_model: String,
+    pub hf_token: Option<String>,
+    pub drive_dir: String,
     pub exec_timeout_secs: u64,
 }
 
@@ -31,15 +36,61 @@ impl Default for ColabConfig {
                 .collect(),
             _ => vec!["L4".into(), "T4".into()],
         };
+        let asr_model =
+            env_non_empty("FRAMEWISE_ASR_MODEL").unwrap_or_else(|| DEFAULT_ASR_MODEL.to_string());
+        let llm_model =
+            env_non_empty("FRAMEWISE_LLM_MODEL").unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string());
+        let drive_dir =
+            env_non_empty("FRAMEWISE_DRIVE_DIR").unwrap_or_else(|| DEFAULT_DRIVE_DIR.to_string());
+        let exec_timeout_secs = env_non_empty("FRAMEWISE_COLAB_TIMEOUT")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&secs| secs >= 60)
+            .unwrap_or(420);
         Self {
             binary: find_colab_binary().unwrap_or_else(|| PathBuf::from("colab")),
             gpu_candidates,
             session_config: None,
-            asr_model: "large-v3-turbo".into(),
-            llm_model: "Qwen/Qwen2.5-7B-Instruct".into(),
-            exec_timeout_secs: 240,
+            asr_model,
+            llm_model,
+            hf_token: resolve_hf_token(),
+            drive_dir,
+            exec_timeout_secs,
         }
     }
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+pub fn resolve_hf_token() -> Option<String> {
+    if let Some(token) = env_non_empty("FRAMEWISE_HF_TOKEN").or_else(|| env_non_empty("HF_TOKEN")) {
+        return Some(token);
+    }
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        candidates.push(PathBuf::from(xdg).join("framewise").join("hf_token"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        candidates.push(home.join(".config/framewise/hf_token"));
+        candidates.push(home.join(".cache/huggingface/token"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("framewise").join("hf_token"));
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub fn find_colab_binary() -> Option<PathBuf> {
@@ -203,7 +254,6 @@ impl ColabCli {
     fn exec_stage(&self, session: &str, remote_dir: &str, stage: &str) -> Result<String> {
         let runner = concat!(
             "import os\n",
-            "os.environ.setdefault('HF_TOKEN', '')\n",
             "_fw_path = os.path.join(os.environ['FW_DIR'], 'worker.py')\n",
             "with open(_fw_path, 'r', encoding='utf-8') as _fw_f:\n",
             "    _fw_code = _fw_f.read()\n",
@@ -313,8 +363,25 @@ impl InferenceProvider for ColabCli {
         let remote_dir = Self::remote_dir(request.run.job_id);
         match request.checkpoint {
             0 => {
-                let mkdir_script = format!(
-                    "import os, torch\nos.makedirs({remote_dir:?}, exist_ok=True)\nvram = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0\nprint(f'[fw:gpu] vram={{vram:.1f}}GiB need_bnb={{int(vram < 20.0)}}')\n"
+                let wheels_dir = format!("{}/wheels", self.config.drive_dir.trim_end_matches('/'));
+                let probe_script = format!(
+                    concat!(
+                        "import os, re, torch\n",
+                        "os.makedirs({remote_dir:?}, exist_ok=True)\n",
+                        "vram = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0\n",
+                        "tf_ok = False\n",
+                        "try:\n",
+                        "    import transformers\n",
+                        "    parts = [int(x) for x in re.findall(r'\\d+', transformers.__version__)[:3]]\n",
+                        "    parts += [0] * (3 - len(parts))\n",
+                        "    tf_ok = tuple(parts) >= (5, 10, 1)\n",
+                        "except Exception:\n",
+                        "    tf_ok = False\n",
+                        "has_wheels = os.path.isdir({wheels_dir:?})\n",
+                        "print(f'[fw:gpu] vram={{vram:.1f}}GiB need_bnb={{int(vram < 32.0)}} need_tf={{int(not tf_ok)}} has_wheels={{int(has_wheels)}}')\n",
+                    ),
+                    remote_dir = remote_dir,
+                    wheels_dir = wheels_dir,
                 );
                 let (probe_out, _) = self.run_cli(
                     &[
@@ -324,17 +391,39 @@ impl InferenceProvider for ColabCli {
                         "--timeout".into(),
                         "60".into(),
                     ],
-                    Some(&mkdir_script),
+                    Some(&probe_script),
                     &[],
                 )?;
-                let need_bnb = probe_out.contains("need_bnb=1")
-                    && !matches!(request.settings.profile, crate::model::Profile::Economy);
+                let is_gemma4 = self
+                    .config
+                    .llm_model
+                    .to_ascii_lowercase()
+                    .contains("gemma-4")
+                    || self
+                        .config
+                        .llm_model
+                        .to_ascii_lowercase()
+                        .contains("gemma4");
+                let need_bnb = probe_out.contains("need_bnb=1");
+                let need_tf = is_gemma4 && probe_out.contains("need_tf=1");
+                let has_wheels = probe_out.contains("has_wheels=1");
 
                 self.upload_file(
                     &session,
                     request.audio_artifact,
                     &format!("{remote_dir}/audio.flac"),
                 )?;
+
+                if let Some(token) = &self.config.hf_token {
+                    let mut token_file = tempfile::NamedTempFile::new()?;
+                    token_file.write_all(token.as_bytes())?;
+                    token_file.as_file().sync_all()?;
+                    self.upload_file(
+                        &session,
+                        token_file.path(),
+                        &format!("{remote_dir}/.hf_token"),
+                    )?;
+                }
 
                 let mut config_file = tempfile::NamedTempFile::new()?;
                 let payload = json!({
@@ -354,6 +443,7 @@ impl InferenceProvider for ColabCli {
                     "source": request.source,
                     "asrModel": self.config.asr_model,
                     "llmModel": self.config.llm_model,
+                    "driveDir": self.config.drive_dir,
                 });
                 serde_json::to_writer_pretty(config_file.as_file_mut(), &payload)?;
                 config_file.as_file().sync_all()?;
@@ -372,8 +462,9 @@ impl InferenceProvider for ColabCli {
                     &format!("{remote_dir}/worker.py"),
                 )?;
 
-                // Install faster-whisper (Silero VAD + word timestamps for exact speech-onset sync)
-                // and bitsandbytes when 4-bit quantization is needed on 16 GiB GPUs.
+                // Install faster-whisper (Silero VAD + word timestamps for exact speech-onset sync),
+                // transformers>=5.10.1 + accelerate for Gemma 4,
+                // and bitsandbytes when 4-bit NF4 quantization is needed (T4/L4).
                 let mut packages: Vec<String> = Vec::new();
                 if request.source.is_empty() {
                     // This release still passes the metadata_errors argument removed in PyAV 19.
@@ -382,13 +473,62 @@ impl InferenceProvider for ColabCli {
                 if request.settings.source_lang == crate::model::SourceLanguage::Auto {
                     packages.push("langdetect==1.0.9".into());
                 }
+                if request.settings.dub_voice {
+                    packages.extend(["vieneu".into(), "soundfile".into()]);
+                }
+                if need_tf {
+                    packages.extend(["transformers>=5.10.1".into(), "accelerate".into()]);
+                }
                 if need_bnb {
                     packages.push("bitsandbytes".into());
                 }
                 if !packages.is_empty() {
-                    let mut args = vec!["install".into(), "-s".into(), session];
-                    args.extend(packages);
-                    let _ = self.run_cli(&args, None, &[]);
+                    if has_wheels {
+                        let pkg_json = serde_json::to_string(&packages)?;
+                        let install_script = format!(
+                            concat!(
+                                "import json, shutil, subprocess, sys\n",
+                                "pkgs = json.loads({pkg_json:?})\n",
+                                "wheels = {wheels_dir:?}\n",
+                                "if shutil.which('uv'):\n",
+                                "    cmd = ['uv', 'pip', 'install', '--system', '--find-links', wheels] + pkgs\n",
+                                "else:\n",
+                                "    cmd = [sys.executable, '-m', 'pip', 'install', '-q', '--find-links', wheels] + pkgs\n",
+                                "subprocess.run(cmd, check=True)\n",
+                                "print('[fw:install] Installed packages using Drive wheelhouse.')\n",
+                            ),
+                            pkg_json = pkg_json,
+                            wheels_dir = wheels_dir,
+                        );
+                        if let Err(err) = self.run_cli(
+                            &[
+                                "exec".into(),
+                                "-s".into(),
+                                session.clone(),
+                                "--timeout".into(),
+                                "240".into(),
+                            ],
+                            Some(&install_script),
+                            &[],
+                        ) {
+                            if Self::verbose() {
+                                eprintln!("[colab:install] Drive wheelhouse install failed ({err}); falling back to colab install...");
+                            }
+                            let mut args = vec!["install".into(), "-s".into(), session];
+                            args.extend(packages);
+                            let res = self.run_cli(&args, None, &[]);
+                            if need_tf {
+                                res?;
+                            }
+                        }
+                    } else {
+                        let mut args = vec!["install".into(), "-s".into(), session];
+                        args.extend(packages);
+                        let res = self.run_cli(&args, None, &[]);
+                        if need_tf {
+                            res?;
+                        }
+                    }
                 }
                 Ok(Batch::Checkpoint)
             }
@@ -409,6 +549,39 @@ impl InferenceProvider for ColabCli {
                 Ok(Batch::Checkpoint)
             }
             _ => {
+                let dub_audio = if request.settings.dub_voice {
+                    if !matches!(
+                        request.settings.target_lang,
+                        crate::model::Language::Vi | crate::model::Language::En
+                    ) {
+                        return Err(Error::Invalid(
+                            "Lồng giọng hiện chỉ hỗ trợ video dịch sang tiếng Việt hoặc tiếng Anh."
+                                .into(),
+                        ));
+                    }
+                    self.exec_stage(&session, &remote_dir, "tts")?;
+                    let dir = tempfile::tempdir()?.keep();
+                    let local_dub = dir.join("dubbed.wav");
+                    self.run_cli(
+                        &[
+                            "download".into(),
+                            "-s".into(),
+                            session.clone(),
+                            format!("{remote_dir}/dubbed.wav"),
+                            local_dub
+                                .to_str()
+                                .ok_or_else(|| {
+                                    Error::Invalid("Đường dẫn kết quả tạm không hợp lệ.".into())
+                                })?
+                                .into(),
+                        ],
+                        None,
+                        &[],
+                    )?;
+                    Some(local_dub)
+                } else {
+                    None
+                };
                 self.exec_stage(&session, &remote_dir, "finalize")?;
                 let temp_dir = tempfile::tempdir()?;
                 let local_result = temp_dir.path().join("result.json");
@@ -436,6 +609,7 @@ impl InferenceProvider for ColabCli {
                 Ok(Batch::Review {
                     segments: parsed.segments,
                     findings: parsed.findings,
+                    dub_audio,
                 })
             }
         }

@@ -68,6 +68,7 @@ pub enum DraftField {
     Minutes(String),
     Budget(String),
     Consent(bool),
+    DubVoice(bool),
 }
 
 #[derive(Debug)]
@@ -101,6 +102,8 @@ impl Draft {
             || glossary.chars().count() > 4000
             || !(1..=180).contains(&minutes)
             || !(0.0..=100.0).contains(&budget)
+            || (self.settings.dub_voice
+                && !matches!(self.settings.target_lang, Language::Vi | Language::En))
         {
             return None;
         }
@@ -127,6 +130,7 @@ impl Draft {
             DraftField::Minutes(value) => self.minutes = value,
             DraftField::Budget(value) => self.budget = value,
             DraftField::Consent(value) => self.settings.simulated_consent = value,
+            DraftField::DubVoice(value) => self.settings.dub_voice = value,
         }
     }
 }
@@ -145,6 +149,7 @@ pub struct BatchDraft {
     pub glossary: text_editor::Content,
     pub consent: bool,
     pub scenario: Scenario,
+    pub dub_voice: bool,
     pub advanced: bool,
 }
 
@@ -163,6 +168,7 @@ impl BatchDraft {
             glossary: text_editor::Content::new(),
             consent: false,
             scenario: Scenario::Normal,
+            dub_voice: false,
             advanced: false,
         }
     }
@@ -178,6 +184,7 @@ impl BatchDraft {
             || glossary.chars().count() > 4000
             || !(1..=180).contains(&minutes)
             || !(0.0..=100.0).contains(&budget)
+            || (self.dub_voice && !matches!(self.target_lang, Language::Vi | Language::En))
         {
             return None;
         }
@@ -193,6 +200,7 @@ impl BatchDraft {
             glossary,
             simulated_consent: self.consent,
             scenario: self.scenario,
+            dub_voice: self.dub_voice,
         })
     }
 
@@ -223,6 +231,10 @@ impl BatchDraft {
                 self.consent = false;
             }
             DraftField::Consent(value) => self.consent = value,
+            DraftField::DubVoice(value) => {
+                self.dub_voice = value;
+                self.consent = false;
+            }
             DraftField::Title(_) | DraftField::Subtitle(_) => {}
         }
     }
@@ -333,6 +345,11 @@ pub enum Message {
     Preview(ExportFormat, Reply<ExportPreview>),
     SaveExport,
     Saved(Reply<bool>),
+    PadRatio(u32),
+    FontSize(u32),
+    MaxLine(u32),
+    ExportVideo,
+    VideoExported(Reply<Option<PathBuf>>),
     Help,
     Cancel,
     RequestDelete(String),
@@ -362,6 +379,9 @@ pub struct App {
     pub player: Option<Player>,
     pub position: u32,
     pub captions: bool,
+    pub pad_pct: u32,
+    pub font_size: u32,
+    pub max_line: u32,
     pub fullscreen: bool,
     pub size: Size,
     id: Option<window::Id>,
@@ -501,6 +521,9 @@ impl App {
                 player: None,
                 position: 0,
                 captions: false,
+                pad_pct: 15,
+                font_size: 20,
+                max_line: 42,
                 fullscreen: false,
                 size: Size::new(1440.0, 960.0),
                 id: None,
@@ -673,6 +696,10 @@ impl App {
         });
         self.segment = segment.map(|seg| seg.id.clone());
         self.position = segment.map(|seg| seg.start_ms as u32).unwrap_or_default();
+        self.max_line = job
+            .as_ref()
+            .map(|job| job.settings.target_lang.max_line_chars() as u32)
+            .unwrap_or(42);
     }
 
     fn put(&mut self, job: Job) {
@@ -782,8 +809,9 @@ impl App {
         let Some((service, id)) = self.service.clone().zip(self.selected.clone()) else {
             return Task::none();
         };
+        let max_line = self.max_line as usize;
         background(
-            move || result(service.export(&id, format)),
+            move || result(service.export_with_max(&id, format, max_line)),
             move |reply| Message::Preview(format, reply),
         )
     }
@@ -1634,6 +1662,7 @@ impl App {
                 if let Some(Modal::Export {
                     format: selected,
                     preview,
+                    ..
                 }) = &mut self.modal
                 {
                     if std::mem::discriminant(selected) == std::mem::discriminant(&format) {
@@ -1650,13 +1679,14 @@ impl App {
                     else {
                         return Task::none();
                     };
+                    let max_line = self.max_line as usize;
                     self.busy = true;
                     return background(
                         move || {
                             let Some(folder) = rfd::FileDialog::new().pick_folder() else {
                                 return Ok(false);
                             };
-                            result(service.save_export(&id, format, &folder))?;
+                            result(service.save_export_with_max(&id, format, &folder, max_line))?;
                             Ok(true)
                         },
                         Message::Saved,
@@ -1671,6 +1701,57 @@ impl App {
                         self.success("Đã lưu tệp xuất vào thư mục đã chọn.");
                     }
                     Ok(false) => {}
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::PadRatio(pad_pct) => {
+                self.pad_pct = pad_pct.min(30);
+            }
+            Message::FontSize(font_size) => {
+                self.font_size = font_size.clamp(12, 36);
+            }
+            Message::MaxLine(max_line) => {
+                self.max_line = max_line.clamp(16, 60);
+            }
+            Message::ExportVideo => {
+                if !matches!(&self.modal, Some(Modal::Export { .. })) {
+                    return Task::none();
+                }
+                let (pad_pct, font_size, max_line) =
+                    (self.pad_pct, self.font_size, self.max_line as usize);
+                let Some((service, id)) = self.service.clone().zip(self.selected.clone()) else {
+                    return Task::none();
+                };
+                self.busy = true;
+                return background(
+                    move || {
+                        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+                            return Ok(None);
+                        };
+                        result(service.export_video(
+                            &id,
+                            &folder,
+                            f64::from(pad_pct) / 100.0,
+                            font_size,
+                            max_line,
+                        ))
+                        .map(Some)
+                    },
+                    Message::VideoExported,
+                );
+            }
+            Message::VideoExported(reply) => {
+                self.busy = false;
+                match reply {
+                    Ok(Some(path)) => {
+                        self.modal = None;
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.success(&self.tr_args("Đã xuất video ghép phụ đề: {0}", &[&name]));
+                    }
+                    Ok(None) => {}
                     Err(error) => self.error(error),
                 }
             }
@@ -1862,6 +1943,9 @@ mod tests {
             player: None,
             position: 0,
             captions: false,
+            pad_pct: 15,
+            font_size: 20,
+            max_line: 42,
             fullscreen: false,
             size: Size::new(1440.0, 960.0),
             id: None,

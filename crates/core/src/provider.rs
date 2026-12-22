@@ -1,6 +1,6 @@
 use crate::model::{Finding, Language, Scenario, Segment, Settings, SubtitleCue};
 use crate::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const STEPS: usize = 6;
 
@@ -28,6 +28,9 @@ pub enum Batch {
     Review {
         segments: Vec<Segment>,
         findings: Vec<Finding>,
+        /// Local path of a dubbed full-length audio track produced alongside
+        /// the segments, if the provider created one.
+        dub_audio: Option<PathBuf>,
     },
 }
 
@@ -167,7 +170,11 @@ impl InferenceProvider for MockColab {
                     .into(),
             level: "warning".into(),
         }];
-        Ok(Batch::Review { segments, findings })
+        Ok(Batch::Review {
+            segments,
+            findings,
+            dub_audio: None,
+        })
     }
 
     fn stop(&self, run: RunId<'_>) -> Result<bool> {

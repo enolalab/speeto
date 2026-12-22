@@ -35,7 +35,7 @@ impl Default for Ffmpeg {
     }
 }
 
-fn executable(name: &str) -> Option<PathBuf> {
+pub(crate) fn executable(name: &str) -> Option<PathBuf> {
     let override_key = format!("FRAMEWISE_{}", name.to_ascii_uppercase());
     let custom = std::env::var_os(override_key).map(PathBuf::from);
     #[cfg(target_os = "windows")]
@@ -73,7 +73,7 @@ fn drain(mut pipe: impl Read) -> io::Result<(Vec<u8>, bool)> {
     Ok((bytes, overflow))
 }
 
-fn run(command: &mut Command, timeout: Duration) -> Result<Vec<u8>> {
+pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<Vec<u8>> {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     command.env_clear().env("LC_ALL", "C");
@@ -136,6 +136,28 @@ fn input_options(command: &mut Command) -> &mut Command {
         "-max_alloc",
         "134217728",
     ])
+}
+
+/// Silent 24 kHz mono WAV used as a stand-in dubbed track in simulation mode.
+pub(crate) fn silent_wav_bytes(duration_ms: u64) -> Vec<u8> {
+    const RATE: u32 = 24_000;
+    let samples = (duration_ms.saturating_mul(RATE as u64) / 1000).min(32_000_000) as usize;
+    let data_len = (samples * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + samples * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&RATE.to_le_bytes());
+    bytes.extend_from_slice(&(RATE * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    bytes.resize(44 + samples * 2, 0);
+    bytes
 }
 
 pub fn validate_media_path(path: &Path) -> Result<PathBuf> {

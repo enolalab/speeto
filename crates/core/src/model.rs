@@ -338,6 +338,8 @@ pub struct Settings {
     pub subtitle_id: Option<String>,
     pub simulated_consent: bool,
     pub scenario: Scenario,
+    #[serde(default)]
+    pub dub_voice: bool,
 }
 
 impl Settings {
@@ -362,6 +364,7 @@ impl Settings {
             subtitle_id: None,
             simulated_consent: false,
             scenario: Scenario::Normal,
+            dub_voice: false,
         }
     }
 }
@@ -405,6 +408,8 @@ pub struct Job {
     pub segments: Vec<Segment>,
     pub findings: Vec<Finding>,
     pub message: Option<String>,
+    #[serde(default)]
+    pub dubbed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -438,6 +443,8 @@ pub struct BatchSettings {
     pub glossary: String,
     pub simulated_consent: bool,
     pub scenario: Scenario,
+    #[serde(default)]
+    pub dub_voice: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

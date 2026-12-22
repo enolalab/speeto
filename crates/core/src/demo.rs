@@ -84,5 +84,6 @@ pub fn project() -> Job {
         segments,
         findings,
         message: None,
+        dubbed: false,
     }
 }

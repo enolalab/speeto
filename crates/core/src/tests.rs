@@ -484,6 +484,7 @@ fn batch_queue_runs_multiple_videos_sequentially_to_review() {
         glossary: "machine learning → học máy".into(),
         simulated_consent: true,
         scenario: Scenario::Normal,
+        dub_voice: false,
     };
 
     let queued = service
@@ -536,4 +537,132 @@ fn batch_queue_runs_multiple_videos_sequentially_to_review() {
     assert!(markdown
         .content
         .contains("シミュレーション結果 (AUTO → JP)"));
+}
+
+#[test]
+fn silent_wav_has_valid_header_and_expected_size() {
+    let bytes = crate::media::silent_wav_bytes(1500);
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[12..16], b"fmt ");
+    assert_eq!(
+        u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+        24_000
+    );
+    assert_eq!(bytes.len(), 44 + 1500 * 24 * 2);
+    assert!(bytes[44..].iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn mock_run_with_dub_voice_stores_silent_dub_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = open(dir.path());
+    let job = draft(dir.path(), &service);
+    let mut settings = job.settings.clone();
+    settings.dub_voice = true;
+    settings.simulated_consent = true;
+    service.settings(&job.id, settings).unwrap();
+    service.prepare(&job.id).unwrap();
+    service.action(&job.id, Action::Start).unwrap();
+    for _ in 0..STEPS {
+        tick(&service, &job.id);
+    }
+    let review = service.get(&job.id).unwrap();
+    assert_eq!(review.status, Status::Review);
+    assert!(review.dubbed);
+    let db = service.connection().unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM job_artifacts WHERE job_id = ?1 AND kind = 'dubFlac'",
+            [&review.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn dub_voice_rejected_for_unsupported_target_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = open(dir.path());
+    let job = draft(dir.path(), &service);
+    let mut settings = job.settings.clone();
+    settings.target_lang = Language::Jp;
+    settings.dub_voice = true;
+    settings.simulated_consent = true;
+    service.settings(&job.id, settings).unwrap();
+    service.prepare(&job.id).unwrap();
+    let error = service.action(&job.id, Action::Start).unwrap_err();
+    assert!(error.to_string().contains("Lồng giọng"));
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe installed"]
+fn real_export_video_uses_dubbed_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let service = Localizer::open(
+        root.join("local"),
+        Box::<Ffmpeg>::default(),
+        Box::new(MockColab),
+    )
+    .unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/orbit-demo.webm");
+    let job = service.import(&source).unwrap();
+    let mut settings = job.settings.clone();
+    settings.dub_voice = true;
+    settings.simulated_consent = true;
+    service.settings(&job.id, settings).unwrap();
+    service.prepare(&job.id).unwrap();
+    service.action(&job.id, Action::Start).unwrap();
+    for _ in 0..STEPS {
+        tick(&service, &job.id);
+    }
+    let review = service.get(&job.id).unwrap();
+    assert_eq!(review.status, Status::Review);
+    assert!(review.dubbed);
+    let out = root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let video = service.export_video(&job.id, &out, 0.0, 20, 42).unwrap();
+    assert!(video.is_file());
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&video)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let streams = String::from_utf8(probe.stdout).unwrap();
+    assert!(streams.lines().any(|line| line.trim() == "video"));
+    assert!(streams.lines().any(|line| line.trim() == "audio"));
+    let duration = std::process::Command::new("ffprobe")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&video)
+        .output()
+        .unwrap();
+    assert!(duration.status.success());
+    let seconds: f64 = String::from_utf8(duration.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        (81.0..=83.0).contains(&seconds),
+        "dubbed export truncated: {seconds}s"
+    );
 }

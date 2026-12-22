@@ -117,6 +117,7 @@ impl InferenceProvider for ReplayProvider {
         Ok(Batch::Review {
             segments: parsed.segments,
             findings: parsed.findings,
+            dub_audio: None,
         })
     }
     fn stop(&self, _: RunId<'_>) -> Result<bool> {

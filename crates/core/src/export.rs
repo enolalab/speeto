@@ -2,6 +2,10 @@ use crate::model::{ExportFormat, ExportPreview, Job, Language, Status};
 use crate::{Error, Result};
 use serde_json::json;
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 pub const MAX_LINE_CHARS: usize = 42;
 pub const MAX_CUE_CHARS: usize = MAX_LINE_CHARS * 2;
@@ -429,13 +433,14 @@ fn split_cjk_segment_cues(
     distribute_cues(start_ms, end_ms, wrapped)
 }
 
-fn split_segment_cues_for_lang(
+fn split_segment_cues_with_max(
     start_ms: u64,
     end_ms: u64,
     text: &str,
     lang: Language,
+    max_line: usize,
 ) -> Vec<SubtitleCue> {
-    let max_line = lang.max_line_chars();
+    let max_line = max_line.clamp(8, 100);
     if lang.uses_no_space_wrapping() {
         return split_cjk_segment_cues(start_ms, end_ms, text, max_line);
     }
@@ -488,6 +493,10 @@ fn split_segment_cues_for_lang(
 }
 
 pub fn subtitle_cues(job: &Job) -> Vec<SubtitleCue> {
+    subtitle_cues_with_max(job, job.settings.target_lang.max_line_chars())
+}
+
+pub fn subtitle_cues_with_max(job: &Job, max_line: usize) -> Vec<SubtitleCue> {
     let mut cues = Vec::with_capacity(job.segments.len());
     let lang = job.settings.target_lang;
     for segment in &job.segments {
@@ -495,11 +504,12 @@ pub fn subtitle_cues(job: &Job) -> Vec<SubtitleCue> {
             .edited_translation
             .as_deref()
             .unwrap_or(&segment.translation);
-        cues.extend(split_segment_cues_for_lang(
+        cues.extend(split_segment_cues_with_max(
             segment.start_ms,
             segment.end_ms,
             raw,
             lang,
+            max_line,
         ));
     }
     cues
@@ -605,7 +615,7 @@ fn export_labels(language: Language) -> [&'static str; 7] {
     }
 }
 
-pub fn preview(job: &Job, format: ExportFormat) -> Result<ExportPreview> {
+pub fn preview(job: &Job, format: ExportFormat, max_line: usize) -> Result<ExportPreview> {
     if !matches!(job.status, Status::Review | Status::Completed) || job.segments.is_empty() {
         return Err(Error::Invalid("Cần xử lý video trước khi xuất.".into()));
     }
@@ -625,7 +635,7 @@ pub fn preview(job: &Job, format: ExportFormat) -> Result<ExportPreview> {
             if vtt {
                 content.push_str("WEBVTT\n\n");
             }
-            for (index, cue) in subtitle_cues(job).iter().enumerate() {
+            for (index, cue) in subtitle_cues_with_max(job, max_line).iter().enumerate() {
                 if !vtt {
                     writeln!(content, "{}", index + 1).unwrap();
                 }
@@ -730,13 +740,135 @@ pub fn preview(job: &Job, format: ExportFormat) -> Result<ExportPreview> {
     })
 }
 
+/// Default fraction of the source height added as a black bar below the picture.
+pub const PAD_FRACTION: f64 = 0.15;
+/// Default subtitle font size (libass points) used when burning subtitles in.
+pub const BURN_FONT_SIZE: u32 = 20;
+
+/// Escape a filesystem path for the ffmpeg `subtitles` filter argument.
+pub fn escape_filter_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace(':', "\\:")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace(',', "\\,")
+        .replace(';', "\\;")
+}
+
+/// SubRip text for the current (possibly edited) translations.
+pub fn srt_content(job: &Job, max_line: usize) -> String {
+    let mut content = String::new();
+    for (index, cue) in subtitle_cues_with_max(job, max_line).iter().enumerate() {
+        writeln!(
+            content,
+            "{}\n{} --> {}\n{}\n",
+            index + 1,
+            clock(cue.start_ms, ','),
+            clock(cue.end_ms, ','),
+            escape_subtitle(&cue.text)
+        )
+        .unwrap();
+    }
+    content
+}
+
+/// ffmpeg video filter that burns subtitles in, optionally onto a black bar
+/// below the picture so captions never cover the content.
+/// `pad_fraction` is the extra height below the picture as a fraction of the
+/// picture height (0.0 disables the bar).
+pub fn burn_filter(srt: &Path, pad_fraction: f64, font_size: u32) -> String {
+    // libx264 + yuv420p need even dimensions; pad first, then draw bottom-center
+    // subtitles (Alignment=2) so they land inside the black bar.
+    let mut filter = String::from("scale=ceil(iw/2)*2:ceil(ih/2)*2");
+    if pad_fraction > 0.0 {
+        filter.push_str(&format!(
+            ",pad=ceil(iw/2)*2:ceil(ih*{:.3}/2)*2:0:0:black",
+            1.0 + pad_fraction
+        ));
+    }
+    filter.push_str(&format!(
+        ",subtitles='{}':force_style='Alignment=2,MarginV=14,FontSize={},BorderStyle=1,Outline=1'",
+        escape_filter_path(srt),
+        font_size.clamp(8, 72),
+    ));
+    filter
+}
+
+/// Burn `srt` subtitles into `source` and write an MP4 (H.264 + AAC).
+/// A nonzero `pad_fraction` adds a black bar of that relative height below
+/// the picture and the subtitles are drawn inside it.
+/// When `dub` is set, the dubbed track replaces the source audio.
+pub fn render_burned_video(
+    source: &Path,
+    srt: &str,
+    output: &Path,
+    pad_fraction: f64,
+    font_size: u32,
+    dub: Option<&Path>,
+) -> Result<()> {
+    let ffmpeg = crate::media::executable("ffmpeg").ok_or(Error::Unavailable(
+        "Cần cài FFmpeg để xuất video ghép phụ đề.",
+    ))?;
+    let mut subtitles = tempfile::Builder::new().suffix(".srt").tempfile()?;
+    subtitles.write_all(srt.as_bytes())?;
+    subtitles.flush()?;
+    let filter = burn_filter(subtitles.path(), pad_fraction, font_size);
+    let mut command = Command::new(ffmpeg);
+    command.args(["-hide_banner", "-v", "error", "-nostdin", "-y", "-i"]);
+    command.arg(source);
+    if let Some(dub) = dub {
+        command.arg("-i").arg(dub);
+    }
+    command.args(["-map", "0:v:0"]);
+    if dub.is_some() {
+        command.args(["-map", "1:a:0"]);
+    } else {
+        command.args(["-map", "0:a?"]);
+    }
+    command
+        .args([
+            "-vf",
+            &filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(output);
+    crate::media::run(&mut command, Duration::from_secs(900)).map_err(|error| match error {
+        Error::Invalid(_) => {
+            Error::Invalid("Không thể xuất video ghép phụ đề. Hãy kiểm tra lại tệp nguồn.".into())
+        }
+        other => other,
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn short_cue_stays_single_line() {
-        let cues = split_segment_cues_for_lang(100, 1400, "Bản dịch đã sửa", Language::Vi);
+        let cues = split_segment_cues_with_max(
+            100,
+            1400,
+            "Bản dịch đã sửa",
+            Language::Vi,
+            Language::Vi.max_line_chars(),
+        );
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].start_ms, 100);
         assert_eq!(cues[0].end_ms, 1400);
@@ -746,7 +878,8 @@ mod tests {
     #[test]
     fn medium_cue_wraps_into_two_balanced_lines() {
         let text = "Chào mừng bạn đến với khóa học máy học căn bản trong chuyên đề này.";
-        let cues = split_segment_cues_for_lang(0, 4200, text, Language::Vi);
+        let cues =
+            split_segment_cues_with_max(0, 4200, text, Language::Vi, Language::Vi.max_line_chars());
         assert_eq!(cues.len(), 1);
         let lines: Vec<&str> = cues[0].text.lines().collect();
         assert_eq!(lines.len(), 2);
@@ -761,7 +894,13 @@ mod tests {
     #[test]
     fn long_vietnamese_cue_splits_cleanly_with_contiguous_timestamps() {
         let text = "Bạn có thể thực hiện một tìm kiếm trên Google, Bing, hoặc Baidu để biết cách làm điều đó. Và điều này hoạt động rất tốt vì phần mềm học máy của chúng đã tính toán được cách xếp hạng các trang web.";
-        let cues = split_segment_cues_for_lang(16_200, 22_900, text, Language::Vi);
+        let cues = split_segment_cues_with_max(
+            16_200,
+            22_900,
+            text,
+            Language::Vi,
+            Language::Vi.max_line_chars(),
+        );
         assert!(
             cues.len() >= 3,
             "expected >= 3 sub-cues, got {}",
@@ -796,7 +935,13 @@ mod tests {
     fn long_duration_cue_splits_for_comfortable_reading() {
         let text =
             "Xin chào với học máy. Học máy là gì? Có thể bạn đã sử dụng nó nhiều lần trong ngày.";
-        let cues = split_segment_cues_for_lang(0, 10_040, text, Language::Vi);
+        let cues = split_segment_cues_with_max(
+            0,
+            10_040,
+            text,
+            Language::Vi,
+            Language::Vi.max_line_chars(),
+        );
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].start_ms, 0);
         assert_eq!(cues[1].end_ms, 10_040);
@@ -806,7 +951,13 @@ mod tests {
     #[test]
     fn three_short_sentences_split_to_at_most_two_per_screen() {
         let text = "Chào bạn. Học máy là gì? Hãy cùng bắt đầu ngay.";
-        let cues = split_segment_cues_for_lang(1000, 5500, text, Language::Vi);
+        let cues = split_segment_cues_with_max(
+            1000,
+            5500,
+            text,
+            Language::Vi,
+            Language::Vi.max_line_chars(),
+        );
         assert_eq!(cues.len(), 2);
         for cue in &cues {
             let sents = cue
@@ -825,7 +976,8 @@ mod tests {
     #[test]
     fn cjk_subtitle_splits_without_spaces_and_uses_language_suffix() {
         let text = "欢迎来到机器学习课程。什么是机器学习？你每天可能已经使用了几十次，只是没有意识到而已。";
-        let cues = split_segment_cues_for_lang(0, 8000, text, Language::Cn);
+        let cues =
+            split_segment_cues_with_max(0, 8000, text, Language::Cn, Language::Cn.max_line_chars());
         assert!(cues.len() >= 2);
         for cue in &cues {
             assert!(cue.text.lines().count() <= 2);
@@ -835,7 +987,135 @@ mod tests {
         }
         let mut job = crate::demo::project();
         job.settings.target_lang = Language::Jp;
-        let out = preview(&job, ExportFormat::Srt).unwrap();
+        let out = preview(&job, ExportFormat::Srt, Language::Jp.max_line_chars()).unwrap();
         assert!(out.filename.ends_with(".ja.srt"));
+    }
+
+    #[test]
+    fn max_line_override_changes_wrapping() {
+        let text = "Chào mừng bạn đến với khóa học máy học căn bản trong chuyên đề này và nhiều điều thú vị khác nữa.";
+        let narrow = split_segment_cues_with_max(0, 6000, text, Language::Vi, 16);
+        let wide = split_segment_cues_with_max(0, 6000, text, Language::Vi, 60);
+        assert!(narrow.len() > wide.len());
+        assert_eq!(wide.len(), 1);
+        let longest = |cues: &[SubtitleCue]| {
+            cues.iter()
+                .flat_map(|cue| cue.text.lines())
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or(0)
+        };
+        assert!(longest(&narrow) < longest(&wide));
+    }
+
+    #[test]
+    fn filter_path_escapes_special_characters() {
+        let escaped = escape_filter_path(Path::new("/tmp/bài giảng [1], 'demo': final.srt"));
+        // Spaces survive: the path is single-quoted inside the filter.
+        assert!(escaped.contains("/tmp/bài giảng"));
+        assert!(escaped.contains("\\:"));
+        assert!(escaped.contains("\\["));
+        assert!(escaped.contains("\\]"));
+        assert!(escaped.contains("\\,"));
+        assert!(escaped.contains("\\'"));
+        assert!(!escaped.contains(".srt\\"), "extension must stay intact");
+    }
+
+    #[test]
+    fn burn_filter_draws_subs_at_bottom_with_optional_black_bar() {
+        let srt = Path::new("/tmp/demo.srt");
+        let plain = burn_filter(srt, 0.0, BURN_FONT_SIZE);
+        assert!(plain.starts_with("scale=ceil(iw/2)*2:ceil(ih/2)*2"));
+        assert!(!plain.contains(",pad="));
+        assert!(plain.contains("subtitles='/tmp/demo.srt'"));
+        assert!(plain.contains("Alignment=2"));
+        assert!(plain.contains("FontSize=20"));
+
+        let padded = burn_filter(srt, 0.2, 26);
+        assert!(padded.contains(",pad=ceil(iw/2)*2:ceil(ih*1.200/2)*2:0:0:black"));
+        assert!(padded.contains("FontSize=26"));
+        assert!(padded.contains("Alignment=2"));
+        // Subtitles render after padding so they land inside the black bar.
+        assert!(padded.find("pad=").unwrap() < padded.find("subtitles=").unwrap());
+    }
+
+    #[test]
+    fn srt_content_numbers_cues_with_comma_clocks() {
+        let job = crate::demo::project();
+        let content = srt_content(&job, job.settings.target_lang.max_line_chars());
+        assert!(content.starts_with("1\n00:"));
+        assert!(content.contains(" --> "));
+        assert!(content.contains(','));
+        assert!(!content.contains("WEBVTT"));
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libass installed"]
+    fn real_ffmpeg_burns_subs_with_and_without_black_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("src.mp4");
+        let make = |output: &str| {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=320x240:rate=30:duration=2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=16000:cl=mono:d=2",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                ])
+                .arg(dir.path().join(output))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        make("src.mp4");
+        let srt = "1\n00:00:00,000 --> 00:00:01,000\nXin chào\n\n2\n00:00:01,000 --> 00:00:02,000\nTạm biệt\n\n";
+        let plain = dir.path().join("plain.mp4");
+        render_burned_video(&source, srt, &plain, 0.0, BURN_FONT_SIZE, None).unwrap();
+        let padded = dir.path().join("padded.mp4");
+        render_burned_video(&source, srt, &padded, PAD_FRACTION, 24, None).unwrap();
+        assert!(plain.is_file() && padded.is_file());
+        assert!(plain.metadata().unwrap().len() > 1000);
+        assert!(padded.metadata().unwrap().len() > 1000);
+        let height = |file: &std::path::Path| {
+            let out = std::process::Command::new("ffprobe")
+                .args([
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=height",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+        };
+        assert_eq!(height(&plain), 240);
+        assert_eq!(height(&padded), 276);
     }
 }

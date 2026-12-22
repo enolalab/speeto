@@ -30,30 +30,32 @@ impl Player {
         sink: &'static str,
     ) -> Result<Self, String> {
         gst::init().map_err(|error| error.to_string())?;
-        let location = path
-            .to_str()
-            .ok_or("Đường dẫn media cần là Unicode hợp lệ.")?;
+        // Percent-encoded file URI: raw paths with spaces or non-ASCII names
+        // would otherwise break gst::parse::launch and fail every format.
+        let uri = gst::glib::filename_to_uri(path, None)
+            .map(|uri| uri.to_string())
+            .map_err(|_| "Không đọc được đường dẫn media.".to_string())?;
         let audio =
             format!("audioconvert ! audioresample ! scaletempo ! volume name=level ! {sink}");
         // The Iced video widget uploads tightly packed NV12 planes. Use even, aligned output dimensions.
         let description = if has_video {
             format!(concat!(
-                "filesrc name=local_source ! decodebin name=decoder ",
-                "decoder. ! audio/x-raw ! queue ! {} ",
+                "uridecodebin3 uri=\"{uri}\" name=decoder ",
+                "decoder. ! audio/x-raw ! queue ! {audio} ",
                 "decoder. ! video/x-raw ! queue ! videoconvert ! videoscale add-borders=true ! ",
                 "appsink name=iced_video caps=video/x-raw,format=NV12,pixel-aspect-ratio=1/1,width=1280,height=720"
-            ), audio)
+            ), uri = uri, audio = audio)
         } else {
-            format!("filesrc name=local_source ! decodebin ! {audio}")
+            format!(
+                "uridecodebin3 uri=\"{uri}\" ! {audio}",
+                uri = uri,
+                audio = audio
+            )
         };
         let pipeline = gst::parse::launch(&description)
             .map_err(|error| error.to_string())?
             .downcast::<gst::Pipeline>()
             .map_err(|_| "Không thể khởi tạo trình phát.")?;
-        pipeline
-            .by_name("local_source")
-            .ok_or("Không tìm thấy nguồn cục bộ.")?
-            .set_property("location", location);
 
         let video = if has_video {
             match Video::from_gst_pipeline(pipeline.clone(), Some(false)) {
@@ -192,6 +194,38 @@ impl Drop for Player {
 mod tests {
     use super::*;
 
+    fn make_clip(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=640x480:rate=30:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo:d=3",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg must be installed for media tests");
+        assert!(status.success(), "could not generate {name}");
+        path
+    }
+
     #[test]
     #[ignore = "requires GStreamer runtime and media plugins"]
     fn packaged_clip_decodes_and_seeks() {
@@ -212,5 +246,29 @@ mod tests {
         assert!(player.muted());
         player.next_rate(24_000).unwrap();
         assert_eq!(player.rate(), 1.25);
+    }
+
+    #[test]
+    #[ignore = "requires GStreamer runtime, media plugins and FFmpeg"]
+    fn other_containers_and_spaced_paths_decode() {
+        let dir = std::env::temp_dir().join(format!(
+            "framewise-playback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        std::fs::create_dir_all(dir.join("bài giảng test")).unwrap();
+        // Space + non-ASCII names must survive pipeline construction.
+        let names = ["clip demo.mp4", "clip demo.mkv", "clip demo.mov"];
+        for name in names {
+            let path = make_clip(&dir.join("bài giảng test"), name);
+            let player = Player::open_with_sink(&path, true, 1_000, "fakesink sync=true").unwrap();
+            let video = player.video.as_ref().expect("clip has a video track");
+            assert_eq!(video.size(), (1280, 720), "{name}");
+            assert!(video.duration().as_secs() >= 2, "{name}");
+            drop(player);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

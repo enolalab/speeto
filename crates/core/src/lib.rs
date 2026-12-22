@@ -350,6 +350,7 @@ impl Localizer {
                 segments: Vec::new(),
                 findings: Vec::new(),
                 message: None,
+                dubbed: false,
             },
             cues,
             recovered: false,
@@ -471,6 +472,7 @@ impl Localizer {
             record.job.settings.glossary = batch.glossary.clone();
             record.job.settings.simulated_consent = true;
             record.job.settings.scenario = batch.scenario;
+            record.job.settings.dub_voice = batch.dub_voice;
             record.job.status = Status::Queued;
             record.job.message = Some("Đang chờ lượt trong hàng đợi batch…".into());
             record.queue_order = Some(next_order);
@@ -654,6 +656,47 @@ impl Localizer {
         Ok(path)
     }
 
+    fn dub_artifact(&self, id: &str) -> Result<PathBuf> {
+        let db = self.connection()?;
+        let (digest, bytes): (String, u64) = db.query_row(
+            "SELECT a.digest, a.bytes FROM artifacts a JOIN job_artifacts ja ON a.digest = ja.digest WHERE ja.job_id = ?1 AND ja.kind = 'dubFlac'",
+            [id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        blake3::Hash::from_hex(&digest)
+            .map_err(|_| Error::Unavailable("Mã giọng lồng cục bộ không hợp lệ."))?;
+        let path = self.root.join("objects").join(digest);
+        let metadata = path.symlink_metadata()?;
+        if !metadata.file_type().is_file() || metadata.len() != bytes {
+            return Err(Error::Unavailable(
+                "Tệp giọng lồng cục bộ không còn nguyên vẹn.",
+            ));
+        }
+        Ok(path)
+    }
+
+    fn store_dub(&self, db: &Connection, id: &str, path: &Path) -> Result<()> {
+        let bytes = fs::read(path)?;
+        if bytes.is_empty() || bytes.len() > 600 * 1024 * 1024 {
+            return Err(Error::Invalid("Track giọng lồng không hợp lệ.".into()));
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(&bytes);
+        let digest = hash.finalize().to_hex().to_string();
+        let object = self.root.join("objects").join(&digest);
+        if !object.is_file() {
+            fs::write(&object, &bytes)?;
+        }
+        db.execute(
+            "INSERT OR IGNORE INTO artifacts VALUES (?1, ?2, 'dubFlac')",
+            params![digest, bytes.len() as u64],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO job_artifacts VALUES (?1, ?2, 'dubFlac')",
+            params![id, digest],
+        )?;
+        Ok(())
+    }
+
     fn stop_run(&self, job_id: &str, attempt_id: &str, scenario: Scenario) -> Cleanup {
         if self
             .provider
@@ -688,6 +731,11 @@ impl Localizer {
         {
             return Err(Error::Unavailable(
                 "Luồng chỉ chạy local chưa khả dụng cho profile hoặc dữ liệu này.",
+            ));
+        }
+        if settings.dub_voice && !matches!(settings.target_lang, Language::Vi | Language::En) {
+            return Err(Error::Invalid(
+                "Lồng giọng hiện chỉ hỗ trợ video dịch sang tiếng Việt hoặc tiếng Anh.".into(),
             ));
         }
         if record.elapsed >= u64::from(settings.max_minutes) * 60_000 {
@@ -1087,13 +1135,27 @@ impl Localizer {
                         .into(),
                     );
                 }
-                Ok(Batch::Review { segments, findings }) => {
+                Ok(Batch::Review {
+                    segments,
+                    findings,
+                    dub_audio,
+                }) => {
                     Self::take_elapsed(&mut record);
                     record.job.completed_steps = STEPS;
                     record.job.segments = segments;
                     record.job.findings = findings;
                     record.job.status = Status::Review;
                     record.job.cleanup = review_cleanup.unwrap_or(Cleanup::Pending);
+                    if let Some(path) = dub_audio {
+                        self.store_dub(&db, &record.job.id, &path)?;
+                        record.job.dubbed = true;
+                    } else if record.job.settings.dub_voice && !self.provider.is_live() {
+                        let silence = crate::media::silent_wav_bytes(record.job.media.duration_ms);
+                        let temp = tempfile::NamedTempFile::new_in(&self.root)?;
+                        fs::write(temp.path(), &silence)?;
+                        self.store_dub(&db, &record.job.id, temp.path())?;
+                        record.job.dubbed = true;
+                    }
                 }
                 Err(_) => {
                     Self::take_elapsed(&mut record);
@@ -1247,11 +1309,101 @@ impl Localizer {
     }
 
     pub fn export(&self, id: &str, format: ExportFormat) -> Result<ExportPreview> {
-        export::preview(&self.get(id)?, format)
+        let job = self.get(id)?;
+        let max_line = job.settings.target_lang.max_line_chars();
+        export::preview(&job, format, max_line)
+    }
+
+    pub fn export_with_max(
+        &self,
+        id: &str,
+        format: ExportFormat,
+        max_line: usize,
+    ) -> Result<ExportPreview> {
+        export::preview(&self.get(id)?, format, max_line)
+    }
+
+    pub fn export_video(
+        &self,
+        id: &str,
+        directory: &Path,
+        pad_fraction: f64,
+        font_size: u32,
+        max_line: usize,
+    ) -> Result<PathBuf> {
+        let job = self.get(id)?;
+        if !matches!(job.status, Status::Review | Status::Completed) || job.segments.is_empty() {
+            return Err(Error::Invalid("Cần xử lý video trước khi xuất.".into()));
+        }
+        if !job.media.video {
+            return Err(Error::Invalid(
+                "Chỉ xuất video ghép phụ đề cho dự án có hình ảnh.".into(),
+            ));
+        }
+        let source = self.source_path(id)?;
+        let stem: String = job
+            .settings
+            .title
+            .chars()
+            .take(75)
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let stem = stem.trim_matches('-');
+        let stem = if stem.is_empty() { "bai-giang" } else { stem };
+        let filename = format!(
+            "framewise-{stem}.{}.mp4",
+            job.settings.target_lang.file_suffix()
+        );
+        let directory = directory.canonicalize()?;
+        if !directory.is_dir() {
+            return Err(Error::Invalid("Chọn một thư mục xuất hợp lệ.".into()));
+        }
+        let destination = directory.join(filename);
+        if destination.exists() {
+            return Err(Error::Invalid(
+                "Tên tệp đã tồn tại. Chọn thư mục khác để giữ tệp hiện có.".into(),
+            ));
+        }
+        let dub = if job.dubbed {
+            Some(self.dub_artifact(id)?)
+        } else {
+            None
+        };
+        export::render_burned_video(
+            &source,
+            &export::srt_content(&job, max_line),
+            &destination,
+            pad_fraction,
+            font_size,
+            dub.as_deref(),
+        )?;
+        Ok(destination)
     }
 
     pub fn save_export(&self, id: &str, format: ExportFormat, directory: &Path) -> Result<()> {
-        let result = self.export(id, format)?;
+        let job = self.get(id)?;
+        self.save_export_with_max(
+            &job.id.clone(),
+            format,
+            directory,
+            job.settings.target_lang.max_line_chars(),
+        )
+    }
+
+    pub fn save_export_with_max(
+        &self,
+        id: &str,
+        format: ExportFormat,
+        directory: &Path,
+        max_line: usize,
+    ) -> Result<()> {
+        let result = self.export_with_max(id, format, max_line)?;
         let directory = directory.canonicalize()?;
         if !directory.is_dir() {
             return Err(Error::Invalid("Chọn một thư mục xuất hợp lệ.".into()));

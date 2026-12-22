@@ -1076,7 +1076,22 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                     ),
                 ]
                 .spacing(11),
+            )
+            .push(
+                checkbox(
+                    app.tr("Lồng giọng đọc bằng giọng mẫu (thay audio gốc khi xuất MP4)"),
+                    settings.dub_voice,
+                )
+                .size(17)
+                .text_shaping(text::Shaping::Advanced)
+                .on_toggle(|value| Message::Field(DraftField::DubVoice(value))),
             );
+        if settings.dub_voice && !matches!(settings.target_lang, Language::Vi | Language::En) {
+            form = form.push(notice(
+                app.tr("Lồng giọng hiện chỉ hỗ trợ đích tiếng Việt hoặc tiếng Anh. Hãy đổi ngôn ngữ đích hoặc tắt lồng giọng."),
+                true,
+            ));
+        }
         let other_running = app
             .running_job()
             .is_some_and(|running| running.id != job.id);
@@ -1583,6 +1598,15 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
             .clamp(235.0, 505.0)
     };
     let mut frame: Column<'a, Message> = column![].width(Fill).spacing(4);
+    // Burn-in preview trick: shrink the picture to free a black bar below it
+    // and draw the active subtitle there, exactly like the exported MP4.
+    // At 0% the captions overlay the picture instead.
+    let bar_h = if app.captions {
+        (height * app.pad_pct as f32 / 100.0).clamp(0.0, height - 60.0)
+    } else {
+        0.0
+    };
+    let media_h = (height - bar_h).max(60.0);
     let media: Ui<'a> =
         if let Some(video) = app.player.as_ref().and_then(|player| player.video.as_ref()) {
             container(
@@ -1592,7 +1616,7 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
                     .on_error(|error| Message::PlaybackError(error.to_string())),
             )
             .center_x(Fill)
-            .center_y(height)
+            .center_y(media_h)
             .into()
         } else if state::is_sample(job) {
             let intro = column![
@@ -1608,12 +1632,12 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
             stack![
                 image(cover())
                     .width(Fill)
-                    .height(height)
+                    .height(media_h)
                     .content_fit(ContentFit::Cover),
                 container(intro)
                     .padding([24, 42])
                     .width(Fill)
-                    .height(height)
+                    .height(media_h)
                     .align_y(alignment::Vertical::Center),
                 container(command(
                     if app.loading_player {
@@ -1625,7 +1649,7 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
                     Button::Secondary
                 ))
                 .center_x(Fill)
-                .center_y(height)
+                .center_y(media_h)
                 .padding([0, 28])
                 .align_x(alignment::Horizontal::Right),
                 container(badge(
@@ -1673,12 +1697,29 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
                 .spacing(10),
             )
             .center_x(Fill)
-            .center_y(height)
+            .center_y(media_h)
             .style(|_| painted(color!(0x11151d), LINE, 0.0))
             .into()
         };
-    let video_with_caption: Ui<'a> = if app.captions {
-        let caption = localizer_core::export::subtitle_cues(job)
+    let video_with_caption: Ui<'a> = if app.captions && bar_h >= 1.0 {
+        let caption = localizer_core::export::subtitle_cues_with_max(job, app.max_line as usize)
+            .into_iter()
+            .find(|cue| (cue.start_ms..cue.end_ms).contains(&(app.position as u64)));
+        let px = (app.font_size as f32 * media_h / 720.0)
+            .round()
+            .clamp(9.0, 30.0) as u16;
+        let bar = container(
+            label(caption.map(|cue| cue.text).unwrap_or_default(), px, TEXT)
+                .align_x(alignment::Horizontal::Center),
+        )
+        .width(Fill)
+        .height(bar_h)
+        .center_x(Fill)
+        .center_y(bar_h)
+        .style(|_| painted(color!(0x000000), color!(0x000000), 0.0));
+        column![media, bar].spacing(0).width(Fill).into()
+    } else if app.captions {
+        let caption = localizer_core::export::subtitle_cues_with_max(job, app.max_line as usize)
             .into_iter()
             .find(|cue| (cue.start_ms..cue.end_ms).contains(&(app.position as u64)));
         if let Some(caption) = caption {
@@ -1703,6 +1744,36 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         media
     };
     frame = frame.push(video_with_caption);
+    if app.captions {
+        frame = frame.push(
+            column![
+                row![
+                    label(app.tr("Dải đen"), 11, MUTED).width(52),
+                    slider(0..=30u32, app.pad_pct, Message::PadRatio)
+                        .step(1u32)
+                        .width(Fill),
+                    label(format!("{}%", app.pad_pct), 11, TEXT).width(40),
+                    label(app.tr("Cỡ chữ"), 11, MUTED).width(48),
+                    slider(12..=36u32, app.font_size, Message::FontSize)
+                        .step(1u32)
+                        .width(Fill),
+                    label(format!("{}", app.font_size), 11, TEXT).width(30),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    label(app.tr("Sub dài"), 11, MUTED).width(52),
+                    slider(16..=60u32, app.max_line, Message::MaxLine)
+                        .step(1u32)
+                        .width(Fill),
+                    label(format!("{}", app.max_line), 11, TEXT).width(40),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            ]
+            .spacing(4),
+        );
+    }
     let playing = app.player.as_ref().is_some_and(|player| !player.paused());
     let controls = row![
         command(
@@ -2463,6 +2534,13 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                     Message::BatchAdvanced,
                     Button::Flat,
                 ),
+                checkbox(
+                    app.tr("Lồng giọng đọc bằng giọng mẫu (thay audio gốc khi xuất MP4)"),
+                    draft.dub_voice,
+                )
+                .size(16)
+                .text_shaping(text::Shaping::Advanced)
+                .on_toggle(|value| Message::BatchField(DraftField::DubVoice(value))),
             ]
             .spacing(10);
 
@@ -2480,6 +2558,14 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
             if restricted {
                 body = body.push(notice(
                     app.tr("Dữ liệu hạn chế không được phép chạy hàng loạt trên Colab."),
+                    true,
+                ));
+            }
+            if draft.dub_voice
+                && !matches!(draft.target_lang, Language::Vi | Language::En)
+            {
+                body = body.push(notice(
+                    app.tr("Lồng giọng hiện chỉ hỗ trợ đích tiếng Việt hoặc tiếng Anh."),
                     true,
                 ));
             }
@@ -2668,6 +2754,41 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
             } else {
                 body = body.push(label(app.tr("Đang tạo bản xem trước…"), 12, MUTED));
             }
+            let mut video_card = column![
+                bold(app.tr("Video ghép phụ đề (MP4)"), 12, TEXT),
+                label(
+                    app.tr("Đẩy phụ đề vào hình, xuất MP4 (H.264 + AAC)."),
+                    11,
+                    MUTED
+                ),
+                label(
+                    app.tr("Bật CC dưới video để xem trước, kéo Dải đen, Cỡ chữ và Sub dài tại đó."),
+                    11,
+                    MUTED
+                ),
+            ]
+            .spacing(8);
+            if let Some(job) = app.job() {
+                if job.dubbed {
+                    video_card = video_card.push(label(
+                        app.tr("✓ Đã có giọng lồng — file MP4 sẽ dùng giọng lồng thay audio gốc."),
+                        11,
+                        ACCENT,
+                    ));
+                } else if job.settings.dub_voice {
+                    video_card = video_card.push(label(
+                        app.tr("Chưa có giọng lồng cho video này — file MP4 sẽ giữ audio gốc."),
+                        11,
+                        AMBER,
+                    ));
+                }
+            }
+            video_card = video_card.push(command(
+                app.tr("Xuất video MP4"),
+                (!app.busy).then_some(Message::ExportVideo),
+                Button::Primary,
+            ));
+            body = body.push(card(video_card).padding(10));
             body = body.push(
                 row![
                     Space::with_width(Fill),

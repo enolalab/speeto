@@ -2,6 +2,7 @@ import gc
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 
 WORK_DIR = Path(os.environ["FW_DIR"])
@@ -9,6 +10,11 @@ STAGE = os.environ["FW_STAGE"]
 
 CONFIG_PATH = WORK_DIR / "config.json"
 AUDIO_PATH = WORK_DIR / "audio.flac"
+HF_TOKEN_PATH = WORK_DIR / ".hf_token"
+
+DEFAULT_LLM_MODEL = "google/gemma-4-12B-it"
+ECONOMY_LLM_MODEL = "google/gemma-4-E4B-it"
+DEFAULT_DRIVE_DIR = "/content/drive/MyDrive/Framewise"
 
 LANG_INFO = {
     "en": ("en", "english", "English", "Latin script only; do NOT output Chinese characters"),
@@ -40,6 +46,11 @@ def is_cjk_lang(code: str) -> bool:
     return str(code or "").strip().lower() in ("cn", "zh", "jp", "ja")
 
 
+def is_gemma4_model(model_id: str) -> bool:
+    low = str(model_id or "").lower()
+    return "gemma-4" in low or "gemma4" in low
+
+
 def detect_text_language(cues):
     try:
         from langdetect import DetectorFactory, LangDetectException, detect
@@ -65,9 +76,101 @@ TRANSLATE_PATH = WORK_DIR / "step2_translate.json"
 QA_PATH = WORK_DIR / "step3_qa.json"
 REWRITE_PATH = WORK_DIR / "step4_rewrite.json"
 RESULT_PATH = WORK_DIR / "result.json"
+DUB_PATH = WORK_DIR / "dubbed.wav"
+
+DUB_SAMPLE_RATE = 24000
+DUB_MAX_SPEEDUP = 1.5
 
 # Cache LLM across stages inside the persistent Colab Jupyter kernel.
 _FW_LLM_CACHE = globals().setdefault("_FW_LLM_CACHE", {})
+
+
+def get_drive_dir(config):
+    raw = str(config.get("driveDir") or DEFAULT_DRIVE_DIR).strip()
+    if not raw:
+        return None
+    drive_path = Path(raw)
+    # Only activate Drive caching when Google Drive is actually mounted.
+    if drive_path.exists():
+        return drive_path
+    if drive_path.parent.exists() and str(drive_path).startswith("/content/drive/"):
+        try:
+            drive_path.mkdir(parents=True, exist_ok=True)
+            return drive_path
+        except Exception:
+            return None
+    return None
+
+
+def bootstrap_env(config):
+    if HF_TOKEN_PATH.is_file():
+        token = HF_TOKEN_PATH.read_text(encoding="utf-8").strip()
+        if token:
+            os.environ["HF_TOKEN"] = token
+            os.environ["HUGGING_FACE_HUB_TOKEN"] = token
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    drive_dir = get_drive_dir(config)
+    if drive_dir is not None:
+        hf_cache = drive_dir / "hf_cache"
+        try:
+            hf_cache.mkdir(parents=True, exist_ok=True)
+            os.environ.setdefault("HF_HOME", str(hf_cache))
+        except Exception:
+            pass
+
+
+def resolve_model_source(repo_id: str, config, aliases=()):
+    """If a model snapshot exists in Google Drive, stage it to local SSD (/tmp/fw_models) for fast loading."""
+    drive_dir = get_drive_dir(config)
+    if drive_dir is None:
+        return repo_id
+    models_root = drive_dir / "models"
+    if not models_root.is_dir():
+        return repo_id
+
+    slug = repo_id.split("/")[-1]
+    candidates = [slug, repo_id.replace("/", "--"), *aliases]
+    src_dir = None
+    chosen_slug = None
+    for name in candidates:
+        cand = models_root / name
+        if cand.is_dir() and any(cand.iterdir()):
+            src_dir = cand
+            chosen_slug = name
+            break
+    if src_dir is None:
+        return repo_id
+
+    local_dir = Path("/tmp/fw_models") / chosen_slug
+    marker = local_dir / ".fw_staged"
+    if marker.is_file():
+        print(f"[fw:cache] Using SSD-staged model at {local_dir}")
+        return str(local_dir)
+
+    try:
+        local_dir.parent.mkdir(parents=True, exist_ok=True)
+        if local_dir.exists():
+            shutil.rmtree(local_dir, ignore_errors=True)
+        print(f"[fw:cache] Staging {src_dir} -> {local_dir} (local SSD)...")
+        shutil.copytree(src_dir, local_dir)
+        marker.write_text("ok", encoding="utf-8")
+        return str(local_dir)
+    except Exception as exc:
+        print(f"[fw:cache] SSD staging failed ({exc!r}); reading directly from {src_dir}...")
+        return str(src_dir)
+
+
+def sync_checkpoint_to_drive(config, local_path: Path):
+    drive_dir = get_drive_dir(config)
+    if drive_dir is None or not local_path.is_file():
+        return
+    job_id = re.sub(r"[^A-Za-z0-9_-]", "", str(config.get("jobId") or "job"))[:48] or "job"
+    try:
+        dst_dir = drive_dir / "jobs" / job_id
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(local_path, dst_dir / local_path.name)
+    except Exception as exc:
+        print(f"[fw:cache] Drive checkpoint sync skipped ({exc!r}).")
 
 
 def load_json(path: Path):
@@ -239,9 +342,9 @@ def _split_long_word_group(words, max_chars=90, max_dur_ms=6000):
             score -= 0.35
         elif pause_ms >= 120:
             score -= 0.18
-        if prev_w["word"].rstrip('\"\')]}').endswith((",", ";", ":", "—", "–")):
+        if prev_w["word"].rstrip('"\')]}').endswith((",", ";", ":", "—", "–")):
             score -= 0.28
-        if next_w["word"].lstrip('\"\'([{').lower() in clause_starters:
+        if next_w["word"].lstrip('"\'([{').lower() in clause_starters:
             score -= 0.10
         if score < best_score:
             best_score = score
@@ -275,7 +378,7 @@ def build_sentence_cues_from_words(words, duration_ms: int):
     current = []
     for idx, word in enumerate(clean_words):
         current.append(word)
-        ends_sent = word["word"].rstrip('\"\')]}」』）》').endswith((".", "?", "!", "…", "。", "？", "！"))
+        ends_sent = word["word"].rstrip('"\')]}」』）》').endswith((".", "?", "!", "…", "。", "？", "！"))
         next_gap = (
             clean_words[idx + 1]["startMs"] - word["endMs"]
             if idx + 1 < len(clean_words)
@@ -354,6 +457,7 @@ def run_asr(config):
             "detectedLang": src_iso or detect_text_language(cues),
             "cues": cues,
         })
+        sync_checkpoint_to_drive(config, ASR_PATH)
         return
 
     model_name = config.get("asrModel", "large-v3-turbo")
@@ -366,8 +470,13 @@ def run_asr(config):
         fw_model = model_name
         if fw_model.startswith("openai/whisper-"):
             fw_model = fw_model[len("openai/whisper-") :]
-        print(f"[fw:asr] Loading faster-whisper ({fw_model}) on CUDA float16 with Silero VAD...")
-        model = WhisperModel(fw_model, device="cuda", compute_type="float16")
+        fw_source = resolve_model_source(
+            fw_model,
+            config,
+            aliases=(f"whisper-{fw_model}", f"faster-whisper-{fw_model}"),
+        )
+        print(f"[fw:asr] Loading faster-whisper ({fw_source}) on CUDA float16 with Silero VAD...")
+        model = WhisperModel(fw_source, device="cuda", compute_type="float16")
         print(f"[fw:asr] Source language: {src_iso or 'auto-detect'}")
         seg_iter, info = model.transcribe(
             str(AUDIO_PATH),
@@ -419,6 +528,7 @@ def run_asr(config):
                     "cues": cues,
                 },
             )
+            sync_checkpoint_to_drive(config, ASR_PATH)
             return
     except Exception as exc:
         print(f"[fw:asr] faster-whisper unavailable or failed ({exc!r}); falling back to transformers...")
@@ -475,6 +585,7 @@ def run_asr(config):
             "detectedLang": detected,
             "cues": cues,
         })
+        sync_checkpoint_to_drive(config, ASR_PATH)
         return
 
     # 1. Prefer Whisper's native sequential long-form timestamp mode (return_timestamps=True,
@@ -520,111 +631,265 @@ def run_asr(config):
         "detectedLang": src_iso or detect_text_language(cues),
         "cues": cues,
     })
+    sync_checkpoint_to_drive(config, ASR_PATH)
+
+
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+CJK_BLOCK_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff01-\uff65]")
+THOUGHT_BLOCK_RE = re.compile(r"<\|channel>thought[\s\S]*?<channel\|>", re.DOTALL)
+
+
+def has_cjk(text: str) -> bool:
+    return bool(CJK_RE.search(text or ""))
+
+
+def strip_thought_blocks(text: str) -> str:
+    return THOUGHT_BLOCK_RE.sub("", text or "").strip()
+
+
+def build_cjk_token_ids(tokenizer):
+    """Collect vocabulary token IDs that emit CJK ideographs/punctuation for hard decoding suppression."""
+    special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    blocked = [
+        tid
+        for tok, tid in vocab.items()
+        if tid not in special_ids and isinstance(tok, str) and CJK_BLOCK_RE.search(tok)
+    ]
+    # Byte-level BPE tokenizers (e.g. Qwen2.5) encode UTF-8 bytes in vocab strings rather than raw CJK.
+    if not blocked and vocab:
+        for tid in sorted(vocab.values()):
+            if tid in special_ids:
+                continue
+            try:
+                decoded = tokenizer.decode([tid], skip_special_tokens=True)
+            except Exception:
+                continue
+            if decoded and CJK_BLOCK_RE.search(decoded):
+                blocked.append(tid)
+    return sorted(set(blocked))
+
+
+def make_cjk_logits_processor(cjk_token_ids):
+    if not cjk_token_ids:
+        return None
+    import torch
+    from transformers import LogitsProcessor, LogitsProcessorList
+
+    class CjkBlockerLogitsProcessor(LogitsProcessor):
+        def __init__(self, token_ids):
+            self._cpu_ids = torch.tensor(token_ids, dtype=torch.long)
+            self._by_device = {}
+
+        def __call__(self, input_ids, scores):
+            dev = scores.device
+            idx = self._by_device.get(dev)
+            if idx is None:
+                valid = self._cpu_ids[self._cpu_ids < scores.shape[-1]]
+                idx = valid.to(dev)
+                self._by_device[dev] = idx
+            if idx.numel() > 0:
+                scores.index_fill_(1, idx, float("-inf"))
+            return scores
+
+    return LogitsProcessorList([CjkBlockerLogitsProcessor(cjk_token_ids)])
+
+
+def _preferred_compute_dtype(torch):
+    if torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability(0)
+        if major >= 8:
+            return torch.bfloat16, "bf16"
+    return torch.float16, "fp16"
+
+
+def _load_single_llm(model_id: str, config, vram_gib: float, torch):
+    source = resolve_model_source(model_id, config)
+    gemma4 = is_gemma4_model(model_id)
+    compute_dtype, dtype_name = _preferred_compute_dtype(torch)
+    low = model_id.lower()
+
+    if gemma4:
+        from transformers import AutoProcessor
+
+        try:
+            from transformers import AutoModelForMultimodalLM as ModelCls
+        except ImportError:
+            from transformers import AutoModelForImageTextToText as ModelCls
+    else:
+        from transformers import AutoModelForCausalLM as ModelCls
+        from transformers import AutoTokenizer
+
+    # Determine whether full-precision (bf16/fp16) fits comfortably in GPU VRAM.
+    is_small = any(tag in low for tag in ("e2b", "e4b", "3b", "4b"))
+    is_mid_7b = "7b" in low or "8b" in low or "9b" in low
+    can_native = (
+        vram_gib >= 32.0
+        or (is_small and vram_gib >= 20.0)
+        or (is_mid_7b and not gemma4 and vram_gib >= 20.0)
+        or ("3b" in low and vram_gib >= 12.0)
+    )
+
+    def load_tokenizer_or_processor():
+        if gemma4:
+            proc = AutoProcessor.from_pretrained(source, padding_side="left")
+            tok = getattr(proc, "tokenizer", proc)
+            return proc, tok
+        tok = AutoTokenizer.from_pretrained(source)
+        return None, tok
+
+    # 1. Try native precision when VRAM allows.
+    if can_native:
+        try:
+            print(f"[fw:llm] Loading {model_id} from {source} (native {dtype_name}, VRAM={vram_gib:.1f} GiB)...")
+            processor, tokenizer = load_tokenizer_or_processor()
+            model = ModelCls.from_pretrained(
+                source,
+                dtype=compute_dtype,
+                device_map="auto",
+            )
+            model.eval()
+            return processor, tokenizer, model, f"{model_id} ({dtype_name})"
+        except Exception as exc:
+            print(f"[fw:llm] Native load of {model_id} failed ({exc!r}); trying 4-bit NF4...")
+            clear_cuda()
+
+    # 2. Load in 4-bit NF4 (fits Gemma 4 12B cleanly in ~7-8 GiB on both T4 16 GiB and L4 24 GiB).
+    from transformers import BitsAndBytesConfig
+
+    print(f"[fw:llm] Loading {model_id} from {source} (4-bit NF4/{dtype_name}, VRAM={vram_gib:.1f} GiB)...")
+    quant = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_compute_dtype=compute_dtype,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+    )
+    processor, tokenizer = load_tokenizer_or_processor()
+    model = ModelCls.from_pretrained(
+        source,
+        quantization_config=quant,
+        dtype=compute_dtype,
+        device_map="auto",
+    )
+    model.eval()
+    return processor, tokenizer, model, f"{model_id} (4-bit)"
 
 
 def get_llm(config):
     profile = str(config.get("profile", "balanced")).lower()
-    preferred = config.get("llmModel", "Qwen/Qwen2.5-7B-Instruct")
-    if profile == "economy" and preferred == "Qwen/Qwen2.5-7B-Instruct":
-        preferred = "Qwen/Qwen2.5-3B-Instruct"
+    preferred = config.get("llmModel", DEFAULT_LLM_MODEL)
+    if profile == "economy" and preferred == DEFAULT_LLM_MODEL:
+        preferred = ECONOMY_LLM_MODEL
 
     if _FW_LLM_CACHE.get("requested") == preferred and "model" in _FW_LLM_CACHE:
-        return _FW_LLM_CACHE["tokenizer"], _FW_LLM_CACHE["model"], _FW_LLM_CACHE["actual"]
+        return _FW_LLM_CACHE
 
     unload_llm()
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     vram_gib = (
         torch.cuda.get_device_properties(0).total_memory / (1024**3)
         if torch.cuda.is_available()
         else 0.0
     )
-    tokenizer = None
-    model = None
-    actual = None
 
-    # Small 3B model fits easily in fp16 on any GPU; 7B fits in bf16 on >= 20 GiB GPUs (L4/A100).
-    if vram_gib >= 20.0 or "3B" in preferred:
-        try:
-            dtype = torch.bfloat16 if vram_gib >= 20.0 else torch.float16
-            dtype_name = "bf16" if dtype == torch.bfloat16 else "fp16"
-            print(f"[fw:llm] Loading {preferred} (native {dtype_name}, VRAM={vram_gib:.1f} GiB)...")
-            tokenizer = AutoTokenizer.from_pretrained(preferred)
-            model = AutoModelForCausalLM.from_pretrained(
-                preferred,
-                dtype=dtype,
-                device_map="auto",
-            )
-            actual = f"{preferred} ({dtype_name})"
-        except Exception as exc:
-            print(f"[fw:llm] Native load failed ({exc!r}); trying 4-bit NF4...")
-            clear_cuda()
+    try:
+        processor, tokenizer, model, actual = _load_single_llm(preferred, config, vram_gib, torch)
+    except Exception as exc:
+        fallback = ECONOMY_LLM_MODEL if is_gemma4_model(preferred) else "Qwen/Qwen2.5-3B-Instruct"
+        if fallback == preferred:
+            raise
+        print(f"[fw:llm] Failed to load {preferred} ({exc!r}); falling back to {fallback}...")
+        clear_cuda()
+        processor, tokenizer, model, actual = _load_single_llm(fallback, config, vram_gib, torch)
 
-    if model is None:
-        try:
-            from transformers import BitsAndBytesConfig
-
-            print(f"[fw:llm] Loading {preferred} (4-bit NF4, VRAM={vram_gib:.1f} GiB)...")
-            quant = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_compute_dtype=torch.float16,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
-            )
-            tokenizer = AutoTokenizer.from_pretrained(preferred)
-            model = AutoModelForCausalLM.from_pretrained(
-                preferred,
-                quantization_config=quant,
-                device_map="auto",
-            )
-            actual = f"{preferred} (4-bit)"
-        except Exception as exc:
-            fallback = "Qwen/Qwen2.5-3B-Instruct"
-            print(
-                f"[fw:llm] 4-bit load of {preferred} failed ({exc!r}); "
-                f"falling back to {fallback} fp16..."
-            )
-            clear_cuda()
-            tokenizer = AutoTokenizer.from_pretrained(fallback)
-            model = AutoModelForCausalLM.from_pretrained(
-                fallback,
-                dtype=torch.float16,
-                device_map="auto",
-            )
-            actual = f"{fallback} (fp16)"
+    cjk_ids = build_cjk_token_ids(tokenizer)
+    print(f"[fw:llm] Loaded {actual} (CJK suppression index: {len(cjk_ids)} tokens).")
 
     _FW_LLM_CACHE.update(
-        {"requested": preferred, "actual": actual, "tokenizer": tokenizer, "model": model}
+        {
+            "requested": preferred,
+            "actual": actual,
+            "is_gemma4": is_gemma4_model(actual),
+            "processor": processor,
+            "tokenizer": tokenizer,
+            "model": model,
+            "cjk_logits_processor": make_cjk_logits_processor(cjk_ids),
+        }
     )
-    print(f"[fw:llm] Loaded {actual}.")
-    return tokenizer, model, actual
+    return _FW_LLM_CACHE
 
 
-def chat_text(config, system_prompt: str, user_prompt: str, max_new_tokens: int = 1024) -> str:
-    import torch
-
-    tokenizer, model, _ = get_llm(config)
+def _render_prompt(bundle, system_prompt: str, user_prompt: str) -> str:
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
-    prompt_text = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
-    )
-    inputs = tokenizer([prompt_text], return_tensors="pt").to(model.device)
+    renderer = bundle["processor"] if bundle["processor"] is not None else bundle["tokenizer"]
+    try:
+        return renderer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+    except TypeError:
+        return renderer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+
+
+def _pad_token_id(tokenizer):
+    if tokenizer.pad_token_id is not None:
+        return tokenizer.pad_token_id
+    eos = tokenizer.eos_token_id
+    if isinstance(eos, (list, tuple)):
+        return eos[0]
+    return eos
+
+
+def _generate_kwargs(bundle, max_new_tokens: int, block_cjk: bool):
+    tokenizer = bundle["tokenizer"]
+    kwargs = {
+        "max_new_tokens": max_new_tokens,
+        "do_sample": False,
+        "temperature": None,
+        "top_p": None,
+        "top_k": None,
+        "pad_token_id": _pad_token_id(tokenizer),
+    }
+    if block_cjk and bundle.get("cjk_logits_processor") is not None:
+        kwargs["logits_processor"] = bundle["cjk_logits_processor"]
+    return kwargs
+
+
+def chat_text(
+    config,
+    system_prompt: str,
+    user_prompt: str,
+    max_new_tokens: int = 1024,
+    block_cjk: bool = False,
+) -> str:
+    import torch
+
+    bundle = get_llm(config)
+    tokenizer = bundle["tokenizer"]
+    model = bundle["model"]
+    prompt_text = _render_prompt(bundle, system_prompt, user_prompt)
+    inputs = tokenizer([prompt_text], return_tensors="pt", add_special_tokens=False).to(model.device)
     with torch.no_grad():
         generated = model.generate(
             **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=tokenizer.eos_token_id,
+            **_generate_kwargs(bundle, max_new_tokens=max_new_tokens, block_cjk=block_cjk),
         )
     new_tokens = generated[0][inputs["input_ids"].shape[1] :]
-    return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+    decoded = tokenizer.decode(new_tokens, skip_special_tokens=True)
+    return strip_thought_blocks(decoded)
 
 
-def chat_text_batch(config, prompts, max_new_tokens: int = 320):
+def chat_text_batch(config, prompts, max_new_tokens: int = 320, block_cjk: bool = False):
     """Run independent (system, user) prompts in one left-padded GPU batch (3-4x faster on T4/L4)."""
     import torch
 
@@ -632,45 +897,58 @@ def chat_text_batch(config, prompts, max_new_tokens: int = 320):
         return []
     if len(prompts) == 1:
         s, u = prompts[0]
-        return [chat_text(config, s, u, max_new_tokens=max_new_tokens)]
+        return [chat_text(config, s, u, max_new_tokens=max_new_tokens, block_cjk=block_cjk)]
 
-    tokenizer, model, _ = get_llm(config)
+    bundle = get_llm(config)
+    tokenizer = bundle["tokenizer"]
+    model = bundle["model"]
     orig_padding_side = tokenizer.padding_side
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id
+        tokenizer.pad_token_id = _pad_token_id(tokenizer)
     try:
-        texts = [
-            tokenizer.apply_chat_template(
-                [{"role": "system", "content": s}, {"role": "user", "content": u}],
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-            for s, u in prompts
-        ]
-        inputs = tokenizer(texts, return_tensors="pt", padding=True).to(model.device)
+        texts = [_render_prompt(bundle, s, u) for s, u in prompts]
+        inputs = tokenizer(
+            texts,
+            return_tensors="pt",
+            padding=True,
+            add_special_tokens=False,
+        ).to(model.device)
         prompt_len = inputs["input_ids"].shape[1]
         with torch.no_grad():
             generated = model.generate(
                 **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=tokenizer.pad_token_id,
+                **_generate_kwargs(bundle, max_new_tokens=max_new_tokens, block_cjk=block_cjk),
             )
         return [
-            tokenizer.decode(row[prompt_len:], skip_special_tokens=True).strip()
+            strip_thought_blocks(tokenizer.decode(row[prompt_len:], skip_special_tokens=True))
             for row in generated
         ]
     except Exception as exc:
         print(f"[fw:llm] Batched generate failed ({exc!r}); falling back to sequential...")
         clear_cuda()
-        return [chat_text(config, s, u, max_new_tokens=max_new_tokens) for s, u in prompts]
+        return [
+            chat_text(config, s, u, max_new_tokens=max_new_tokens, block_cjk=block_cjk)
+            for s, u in prompts
+        ]
     finally:
         tokenizer.padding_side = orig_padding_side
 
 
-def chat_json(config, system_prompt: str, user_prompt: str, max_new_tokens: int = 1536):
-    raw = chat_text(config, system_prompt, user_prompt, max_new_tokens=max_new_tokens)
+def chat_json(
+    config,
+    system_prompt: str,
+    user_prompt: str,
+    max_new_tokens: int = 1536,
+    block_cjk: bool = False,
+):
+    raw = chat_text(
+        config,
+        system_prompt,
+        user_prompt,
+        max_new_tokens=max_new_tokens,
+        block_cjk=block_cjk,
+    )
     return extract_json(raw)
 
 
@@ -706,15 +984,8 @@ def parse_glossary(glossary_text: str):
     return pairs
 
 
-CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-
-
-def has_cjk(text: str) -> bool:
-    return bool(CJK_RE.search(text or ""))
-
-
 def clean_single_line(text: str) -> str:
-    text = text.strip()
+    text = strip_thought_blocks(text)
     text = re.sub(r"^(?:Bản dịch(?:\s+tiếng Việt)?|VI|Translation)\s*[:：]\s*", "", text, flags=re.I)
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'", "“"):
         text = text[1:-1].strip()
@@ -732,6 +1003,7 @@ def run_translate(config):
     src_code, src_iso, _, src_name, _ = source_language(config, asr_data.get("detectedLang"))
     tgt_code, tgt_iso, _, tgt_name, tgt_script = resolve_lang(config.get("targetLang"), "vi")
     allow_cjk = is_cjk_lang(tgt_code)
+    block_cjk = not allow_cjk
     same_language = src_iso == tgt_iso
 
     if same_language:
@@ -774,7 +1046,12 @@ def run_translate(config):
     batch_size = 4
     for offset in range(0, len(prompts), batch_size):
         raw_outputs.extend(
-            chat_text_batch(config, prompts[offset : offset + batch_size], max_new_tokens=280)
+            chat_text_batch(
+                config,
+                prompts[offset : offset + batch_size],
+                max_new_tokens=280,
+                block_cjk=block_cjk,
+            )
         )
 
     def has_prompt_leak(val: str) -> bool:
@@ -831,11 +1108,14 @@ def run_translate(config):
                     f"You are a precise {src_name}-to-{tgt_name} subtitle translator. Output ONLY the translated subtitle sentence and nothing else.",
                     retry_prompt,
                     max_new_tokens=280,
+                    block_cjk=block_cjk,
                 )
             )
             retry_bad_script = (not allow_cjk) and has_cjk(retry)
             if retry and not retry_bad_script and not has_prompt_leak(retry):
                 translated = retry
+            elif bad_script:
+                translated = CJK_RE.sub("", translated).strip()
 
         segments.append(
             {
@@ -859,6 +1139,7 @@ def run_translate(config):
             "segments": segments,
         },
     )
+    sync_checkpoint_to_drive(config, TRANSLATE_PATH)
 
 
 def run_qa(config):
@@ -868,8 +1149,11 @@ def run_qa(config):
     glossary_raw = config.get("glossary", "").strip()
     glossary_pairs = parse_glossary(glossary_raw)
     src_code, _, _, src_name, _ = source_language(config, data.get("sourceLang"))
-    tgt_code, _, _, tgt_name, _ = resolve_lang(data.get("targetLang") or config.get("targetLang"), "vi")
+    tgt_code, _, _, tgt_name, tgt_script = resolve_lang(
+        data.get("targetLang") or config.get("targetLang"), "vi"
+    )
     allow_cjk = is_cjk_lang(tgt_code)
+    block_cjk = not allow_cjk
     src_cjk = is_cjk_lang(src_code)
 
     findings = []
@@ -934,7 +1218,7 @@ def run_qa(config):
     # 2. Semantic LLM QA pass.
     system_prompt = (
         f"You are a translation QA editor reviewing a {src_name} -> {tgt_name} lecture localization. "
-        f"Write the finding titles and details in {tgt_name}. "
+        f"Write the finding titles and details strictly in {tgt_script}. "
         "Review all segments and identify 2 to 4 most important issues for a human reviewer:\n"
         "- Suspected ASR mishearings or wrong proper nouns\n"
         "- Wrong numbers, units, or quantifiers\n"
@@ -955,7 +1239,13 @@ def run_qa(config):
     )
     valid_ids = {s["id"] for s in segments}
     try:
-        items = chat_json(config, system_prompt, user_prompt, max_new_tokens=1024)
+        items = chat_json(
+            config,
+            system_prompt,
+            user_prompt,
+            max_new_tokens=1024,
+            block_cjk=block_cjk,
+        )
         if isinstance(items, dict) and "findings" in items:
             items = items["findings"]
         if isinstance(items, list):
@@ -965,9 +1255,11 @@ def run_qa(config):
                 seg_id = str(item.get("segmentId", ""))
                 if seg_id not in valid_ids:
                     continue
-                title = str(item.get("title", "Review translation")).strip()
-                detail = str(item.get("detail", "")).strip()
+                title = strip_thought_blocks(str(item.get("title", "Review translation")))
+                detail = strip_thought_blocks(str(item.get("detail", "")))
                 level = str(item.get("level", "info")).lower()
+                if not allow_cjk and (has_cjk(title) or has_cjk(detail)):
+                    continue
                 if title and detail:
                     add_finding(seg_id, title, detail, level)
     except Exception as exc:
@@ -984,6 +1276,7 @@ def run_qa(config):
     findings = findings[:6]
     print(f"[fw:qa] Produced {len(findings)} QA findings.")
     save_json(QA_PATH, {"findings": findings})
+    sync_checkpoint_to_drive(config, QA_PATH)
 
 
 def run_rewrite(config):
@@ -992,7 +1285,11 @@ def run_rewrite(config):
     segments = data["segments"]
     domain = config.get("domain", "General Education")
     audience = config.get("audience", "Beginners")
-    _, _, _, tgt_name, tgt_script = resolve_lang(data.get("targetLang") or config.get("targetLang"), "vi")
+    tgt_code, _, _, tgt_name, tgt_script = resolve_lang(
+        data.get("targetLang") or config.get("targetLang"), "vi"
+    )
+    allow_cjk = is_cjk_lang(tgt_code)
+    block_cjk = not allow_cjk
 
     system_prompt = (
         f"You are an educational script editor writing smooth {tgt_name} lecture narration ({tgt_script}).\n"
@@ -1019,17 +1316,27 @@ def run_rewrite(config):
             f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
         )
         try:
-            items = chat_json(config, system_prompt, user_prompt, max_new_tokens=1536)
+            items = chat_json(
+                config,
+                system_prompt,
+                user_prompt,
+                max_new_tokens=1536,
+                block_cjk=block_cjk,
+            )
             if isinstance(items, dict) and "items" in items:
                 items = items["items"]
             if isinstance(items, list):
                 for entry in items:
                     if isinstance(entry, dict) and entry.get("id") and entry.get("rewrite"):
                         rw = clean_single_line(str(entry["rewrite"]))
+                        if not allow_cjk and has_cjk(rw):
+                            rw = ""
                         add = entry.get("addition")
                         if isinstance(add, str):
                             add = clean_single_line(add) or None
                             if add and add.lower() in ("null", "none", "không có", "无", "なし", "없음"):
+                                add = None
+                            if add and (not allow_cjk) and has_cjk(add):
                                 add = None
                         else:
                             add = None
@@ -1059,9 +1366,87 @@ def run_rewrite(config):
         )
     print(f"[fw:rewrite] Rewrote {len(enriched)} segments ({additions_count} conceptual additions).")
     save_json(REWRITE_PATH, {"segments": enriched})
+    sync_checkpoint_to_drive(config, REWRITE_PATH)
 
 
-def run_finalize():
+def _resample_mono(clip, src_rate: int, dst_rate: int):
+    import numpy as np
+
+    clip = np.asarray(clip, dtype=np.float32).reshape(-1)
+    if src_rate == dst_rate or clip.size == 0:
+        return clip
+    count = max(1, int(round(clip.size * dst_rate / src_rate)))
+    old = np.linspace(0.0, 1.0, clip.size)
+    new = np.linspace(0.0, 1.0, count)
+    return np.interp(new, old, clip).astype(np.float32)
+
+
+def run_tts(config):
+    """Synthesize the translated cues with a preset voice and lay them on a timeline."""
+    trans_data = load_json(TRANSLATE_PATH)
+    segments = trans_data.get("segments", [])
+    if not segments:
+        raise ValueError("No translated segments to dub.")
+    tgt_code = str(trans_data.get("targetLang", config.get("targetLang", "vi"))).lower()
+    if tgt_code not in ("vi", "en"):
+        raise ValueError(f"Dubbing supports Vietnamese and English targets, got {tgt_code!r}.")
+    duration_ms = max(int(config.get("durationMs", 0)), 1)
+    try:
+        from vieneu import Vieneu
+    except ImportError as error:
+        raise RuntimeError(
+            "VieNeu-TTS is not installed on the Colab runtime (pip install vieneu)."
+        ) from error
+    import numpy as np
+    import soundfile as sf
+
+    tts = Vieneu()
+    total = duration_ms * DUB_SAMPLE_RATE // 1000
+    timeline = np.zeros(total, dtype=np.float32)
+    voiced = 0
+    for seg in segments:
+        text = (seg.get("translation") or "").strip()
+        start_ms = int(seg.get("startMs", 0))
+        end_ms = int(seg.get("endMs", start_ms))
+        if not text or end_ms <= start_ms:
+            continue
+        start = start_ms * DUB_SAMPLE_RATE // 1000
+        slot = max((end_ms - start_ms) * DUB_SAMPLE_RATE // 1000, 1)
+        clip_path = WORK_DIR / "_tts_clip.wav"
+        tts.save(tts.infer(text), str(clip_path))
+        clip, rate = sf.read(str(clip_path))
+        clip = np.asarray(clip, dtype=np.float32)
+        if clip.ndim == 2:
+            clip = clip.mean(axis=1)
+        clip = clip.reshape(-1)
+        if clip.size == 0:
+            continue
+        clip = _resample_mono(clip, int(rate), DUB_SAMPLE_RATE)
+        if clip.size > slot:
+            if clip.size / slot > DUB_MAX_SPEEDUP:
+                clip = clip[:slot]
+            else:
+                clip = _resample_mono(clip, clip.size, slot)
+        if start >= total:
+            continue
+        end = min(start + clip.size, total)
+        timeline[start:end] = clip[: end - start]
+        voiced += 1
+    peak = float(np.max(np.abs(timeline))) if voiced else 0.0
+    if peak > 0.89:
+        timeline = (timeline * (0.89 / peak)).astype(np.float32)
+    import wave
+
+    with wave.open(str(DUB_PATH), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(DUB_SAMPLE_RATE)
+        wav.writeframes((np.clip(timeline, -1.0, 1.0) * 32767).astype(np.int16).tobytes())
+    print(f"[fw:tts] Dubbed {voiced}/{len(segments)} segments to {DUB_PATH.name}.")
+    sync_checkpoint_to_drive(config, DUB_PATH)
+
+
+def run_finalize(config):
     rewrite_data = load_json(REWRITE_PATH)
     qa_data = load_json(QA_PATH)
     asr_data = load_json(ASR_PATH)
@@ -1073,6 +1458,12 @@ def run_finalize():
         "findings": qa_data["findings"],
     }
     save_json(RESULT_PATH, result)
+    sync_checkpoint_to_drive(config, RESULT_PATH)
+    if HF_TOKEN_PATH.is_file():
+        try:
+            HF_TOKEN_PATH.unlink()
+        except Exception:
+            pass
     unload_llm()
     print(
         f"[fw:finalize] Saved result.json ({len(result['segments'])} segments, "
@@ -1082,6 +1473,7 @@ def run_finalize():
 
 def main():
     config = load_json(CONFIG_PATH)
+    bootstrap_env(config)
     if STAGE == "asr":
         run_asr(config)
     elif STAGE == "translate":
@@ -1090,8 +1482,10 @@ def main():
         run_qa(config)
     elif STAGE == "rewrite":
         run_rewrite(config)
+    elif STAGE == "tts":
+        run_tts(config)
     elif STAGE == "finalize":
-        run_finalize()
+        run_finalize(config)
     else:
         raise ValueError(f"Unknown stage: {STAGE}")
     print(f"[fw:done:{STAGE}]")

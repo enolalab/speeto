@@ -9,7 +9,7 @@ Framewise is a desktop app for localizing recorded lectures. Turn video or audio
 - **Import recordings.** Open local video and audio files or import YouTube videos and playlists with `yt-dlp`. Use embedded subtitles, attach an SRT or WebVTT file, or transcribe the audio.
 - **Localize a lecture.** Choose the source and target languages, set the topic and audience, and add a project glossary. Process one recording or queue several with shared settings.
 - **Review in context.** Jump from a quality finding to the corresponding point in the video. Compare the transcript, translation, and rewritten narration, then edit the translated text and mark issues as reviewed.
-- **Export the results.** Preview and save SubRip (SRT), WebVTT, Markdown, JSON, or a plain-text narration script.
+- **Export the results.** Preview and save SubRip (SRT), WebVTT, Markdown, JSON, or a plain-text narration script. Tick **Lồng giọng đọc** in Lecture setup to dub the translation with a preset voice on the Colab GPU (Vietnamese/English targets); the exported MP4 then replaces the original audio with the dubbed track.
 
 ## Quick start
 
@@ -58,7 +58,7 @@ Override the default pair for an individual project in **Lecture setup** or appl
 
 **Google Colab CLI** runs inference on a remote GPU and can consume Colab compute units. Install the CLI with `uv tool install google-colab-cli` or `pip install google-colab-cli`, then run `colab usage` to verify that it can access your account. Framewise selects live mode at startup when it finds the executable. You can also switch modes in **Settings** while the queue is idle.
 
-The live pipeline prepares audio, recognizes speech with Whisper large-v3-turbo, translates each cue with surrounding context, checks the translation, rewrites the narration, and saves the results. The Economy profile uses Qwen2.5-3B-Instruct for language tasks. Balanced and Expert request Qwen2.5-7B-Instruct.
+The live pipeline prepares audio, recognizes speech with Whisper large-v3-turbo, translates each cue with surrounding context, checks the translation, rewrites the narration, and saves the results. The Economy profile uses `google/gemma-4-E4B-it` for language tasks. Balanced and Expert request `google/gemma-4-12B-it` (4-bit NF4 on 16–24 GiB GPUs, native BF16 on ≥32 GiB GPUs) with hard CJK token suppression enabled for non-CJK target languages.
 
 Framewise stores the original recording path, preferences, job state, checkpoints, edits, and extracted audio in the local workspace. Live runs send extracted audio, selected subtitle cues, and relevant project settings to the Colab runtime. Framewise requests shutdown after a run finishes or is canceled and exposes a verification action when shutdown is pending.
 
@@ -69,7 +69,12 @@ Framewise stores the original recording path, preferences, job state, checkpoint
 | `FRAMEWISE_PROVIDER` | Select `mock` for simulation or `colab` for live processing when the CLI is available. |
 | `FRAMEWISE_COLAB` | Absolute path to the `colab` executable. |
 | `FRAMEWISE_COLAB_GPU` | Comma-separated GPU preference order. Defaults to `L4,T4`. |
+| `FRAMEWISE_COLAB_TIMEOUT` | Per-stage execution timeout in seconds (minimum `60`). Defaults to `420`. |
 | `FRAMEWISE_COLAB_VERBOSE` | Set to `1` to print Colab stage logs to stderr. |
+| `FRAMEWISE_LLM_MODEL` | Override the Hugging Face LLM model ID. Defaults to `google/gemma-4-12B-it`. |
+| `FRAMEWISE_ASR_MODEL` | Override the Whisper ASR model name. Defaults to `large-v3-turbo`. |
+| `FRAMEWISE_HF_TOKEN` or `HF_TOKEN` | Hugging Face access token (also auto-read from `~/.config/framewise/hf_token`). |
+| `FRAMEWISE_DRIVE_DIR` | Google Drive cache directory inside Colab when mounted. Defaults to `/content/drive/MyDrive/Framewise`. |
 | `FRAMEWISE_FFMPEG` and `FRAMEWISE_FFPROBE` | Absolute paths to the media executables. |
 | `FRAMEWISE_YT_DLP` | Absolute path to `yt-dlp` for YouTube imports. |
 
