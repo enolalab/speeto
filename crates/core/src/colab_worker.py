@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 
 WORK_DIR = Path(os.environ["FW_DIR"])
@@ -11,10 +12,11 @@ STAGE = os.environ["FW_STAGE"]
 CONFIG_PATH = WORK_DIR / "config.json"
 AUDIO_PATH = WORK_DIR / "audio.flac"
 HF_TOKEN_PATH = WORK_DIR / ".hf_token"
+RCLONE_CONF_PATH = WORK_DIR / ".rclone.conf"
 
 DEFAULT_LLM_MODEL = "google/gemma-4-12B-it"
 ECONOMY_LLM_MODEL = "google/gemma-4-E4B-it"
-DEFAULT_DRIVE_DIR = "/content/drive/MyDrive/Framewise"
+DEFAULT_DRIVE_DIR = "/content/drive/MyDrive/Speeto"
 
 LANG_INFO = {
     "en": ("en", "english", "English", "Latin script only; do NOT output Chinese characters"),
@@ -119,58 +121,137 @@ def bootstrap_env(config):
             pass
 
 
-def resolve_model_source(repo_id: str, config, aliases=()):
-    """If a model snapshot exists in Google Drive, stage it to local SSD (/tmp/fw_models) for fast loading."""
-    drive_dir = get_drive_dir(config)
-    if drive_dir is None:
-        return repo_id
-    models_root = drive_dir / "models"
-    if not models_root.is_dir():
-        return repo_id
+def get_rclone_spec(config):
+    """Return (rclone_bin, conf_path, remote_base) when rclone Drive cache is enabled and configured."""
+    if not config.get("driveEnabled"):
+        return None
+    if not RCLONE_CONF_PATH.is_file():
+        return None
+    rclone_bin = shutil.which("rclone") or (
+        "/usr/local/bin/rclone" if Path("/usr/local/bin/rclone").is_file() else None
+    )
+    if not rclone_bin:
+        return None
+    remote = str(config.get("rcloneRemote") or "speeto-drive").strip() or "speeto-drive"
+    folder = str(config.get("driveFolder") or "Speeto").strip().strip("/") or "Speeto"
+    return rclone_bin, RCLONE_CONF_PATH, f"{remote}:{folder}"
 
+
+def resolve_model_source(repo_id: str, config, aliases=()):
+    """If a model snapshot exists on Google Drive (mounted or via rclone), stage it to local SSD (/tmp/fw_models)."""
     slug = repo_id.split("/")[-1]
     candidates = [slug, repo_id.replace("/", "--"), *aliases]
-    src_dir = None
-    chosen_slug = None
+
+    # 1. Reuse any snapshot already staged on local SSD in this Colab session.
     for name in candidates:
-        cand = models_root / name
-        if cand.is_dir() and any(cand.iterdir()):
-            src_dir = cand
-            chosen_slug = name
-            break
-    if src_dir is None:
-        return repo_id
+        local_dir = Path("/tmp/fw_models") / name
+        if (local_dir / ".fw_staged").is_file():
+            print(f"[fw:cache] Using SSD-staged model at {local_dir}")
+            return str(local_dir)
 
-    local_dir = Path("/tmp/fw_models") / chosen_slug
-    marker = local_dir / ".fw_staged"
-    if marker.is_file():
-        print(f"[fw:cache] Using SSD-staged model at {local_dir}")
-        return str(local_dir)
+    # 2. Check mounted Google Drive (/content/drive/MyDrive/Speeto/models).
+    drive_dir = get_drive_dir(config)
+    if drive_dir is not None:
+        models_root = drive_dir / "models"
+        if models_root.is_dir():
+            for name in candidates:
+                src_dir = models_root / name
+                if src_dir.is_dir() and any(src_dir.iterdir()):
+                    local_dir = Path("/tmp/fw_models") / name
+                    marker = local_dir / ".fw_staged"
+                    try:
+                        local_dir.parent.mkdir(parents=True, exist_ok=True)
+                        if local_dir.exists():
+                            shutil.rmtree(local_dir, ignore_errors=True)
+                        print(f"[fw:cache] Staging {src_dir} -> {local_dir} (local SSD)...")
+                        shutil.copytree(src_dir, local_dir)
+                        marker.write_text("ok", encoding="utf-8")
+                        return str(local_dir)
+                    except Exception as exc:
+                        print(f"[fw:cache] SSD staging failed ({exc!r}); reading directly from {src_dir}...")
+                        return str(src_dir)
 
-    try:
-        local_dir.parent.mkdir(parents=True, exist_ok=True)
-        if local_dir.exists():
-            shutil.rmtree(local_dir, ignore_errors=True)
-        print(f"[fw:cache] Staging {src_dir} -> {local_dir} (local SSD)...")
-        shutil.copytree(src_dir, local_dir)
-        marker.write_text("ok", encoding="utf-8")
-        return str(local_dir)
-    except Exception as exc:
-        print(f"[fw:cache] SSD staging failed ({exc!r}); reading directly from {src_dir}...")
-        return str(src_dir)
+    # 3. Check Google Drive via rclone (automatic CLI workflow without interactive drivemount).
+    spec = get_rclone_spec(config)
+    if spec is not None:
+        rclone_bin, conf_path, remote_base = spec
+        try:
+            ls_res = subprocess.run(
+                [rclone_bin, "--config", str(conf_path), "lsf", "--dirs-only", f"{remote_base}/models"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if ls_res.returncode == 0:
+                available = {line.strip().rstrip("/") for line in ls_res.stdout.splitlines() if line.strip()}
+                chosen = next((name for name in candidates if name in available), None)
+                if chosen:
+                    local_dir = Path("/tmp/fw_models") / chosen
+                    marker = local_dir / ".fw_staged"
+                    local_dir.parent.mkdir(parents=True, exist_ok=True)
+                    if local_dir.exists():
+                        shutil.rmtree(local_dir, ignore_errors=True)
+                    print(f"[fw:cache] Pulling {remote_base}/models/{chosen} -> {local_dir} via rclone...")
+                    cp_res = subprocess.run(
+                        [
+                            rclone_bin,
+                            "--config",
+                            str(conf_path),
+                            "copy",
+                            "--transfers",
+                            "8",
+                            "--multi-thread-streams",
+                            "4",
+                            f"{remote_base}/models/{chosen}",
+                            str(local_dir),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=600,
+                    )
+                    if cp_res.returncode == 0 and any(local_dir.iterdir()):
+                        marker.write_text("ok", encoding="utf-8")
+                        return str(local_dir)
+                    print(f"[fw:cache] rclone model pull failed ({cp_res.stderr.strip()[:200]}); falling back to Hugging Face...")
+        except Exception as exc:
+            print(f"[fw:cache] rclone model staging skipped ({exc!r}); falling back to Hugging Face...")
+
+    return repo_id
 
 
 def sync_checkpoint_to_drive(config, local_path: Path):
-    drive_dir = get_drive_dir(config)
-    if drive_dir is None or not local_path.is_file():
+    if not local_path.is_file():
         return
     job_id = re.sub(r"[^A-Za-z0-9_-]", "", str(config.get("jobId") or "job"))[:48] or "job"
-    try:
-        dst_dir = drive_dir / "jobs" / job_id
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(local_path, dst_dir / local_path.name)
-    except Exception as exc:
-        print(f"[fw:cache] Drive checkpoint sync skipped ({exc!r}).")
+    drive_dir = get_drive_dir(config)
+    if drive_dir is not None:
+        try:
+            dst_dir = drive_dir / "jobs" / job_id
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(local_path, dst_dir / local_path.name)
+            return
+        except Exception as exc:
+            print(f"[fw:cache] Drive checkpoint sync skipped ({exc!r}).")
+            return
+    spec = get_rclone_spec(config)
+    if spec is not None:
+        rclone_bin, conf_path, remote_base = spec
+        try:
+            subprocess.run(
+                [
+                    rclone_bin,
+                    "--config",
+                    str(conf_path),
+                    "copyto",
+                    str(local_path),
+                    f"{remote_base}/jobs/{job_id}/{local_path.name}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except Exception as exc:
+            print(f"[fw:cache] rclone checkpoint sync skipped ({exc!r}).")
 
 
 def load_json(path: Path):
@@ -1462,6 +1543,11 @@ def run_finalize(config):
     if HF_TOKEN_PATH.is_file():
         try:
             HF_TOKEN_PATH.unlink()
+        except Exception:
+            pass
+    if RCLONE_CONF_PATH.is_file():
+        try:
+            RCLONE_CONF_PATH.unlink()
         except Exception:
             pass
     unload_llm()

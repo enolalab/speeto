@@ -1,4 +1,4 @@
-use crate::model::{Finding, Segment};
+use crate::model::{ColabReload, Finding, Segment, DEFAULT_DRIVE_FOLDER};
 use crate::provider::{Batch, BatchRequest, InferenceProvider, MockColab, RunId};
 use crate::{Error, Result};
 use serde::Deserialize;
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const WORKER_SCRIPT: &str = include_str!("colab_worker.py");
 const DEFAULT_ASR_MODEL: &str = "large-v3-turbo";
 const DEFAULT_LLM_MODEL: &str = "google/gemma-4-12B-it";
-const DEFAULT_DRIVE_DIR: &str = "/content/drive/MyDrive/Framewise";
+const DEFAULT_DRIVE_DIR: &str = "/content/drive/MyDrive/Speeto";
 
 #[derive(Clone, Debug)]
 pub struct ColabConfig {
@@ -23,12 +23,15 @@ pub struct ColabConfig {
     pub llm_model: String,
     pub hf_token: Option<String>,
     pub drive_dir: String,
+    pub drive_enabled: bool,
+    pub drive_folder: String,
+    pub rclone_config: Option<PathBuf>,
     pub exec_timeout_secs: u64,
 }
 
 impl Default for ColabConfig {
     fn default() -> Self {
-        let gpu_candidates = match std::env::var("FRAMEWISE_COLAB_GPU") {
+        let gpu_candidates = match std::env::var("SPEETO_COLAB_GPU") {
             Ok(value) if !value.trim().is_empty() => value
                 .split(',')
                 .map(|item| item.trim().to_string())
@@ -37,12 +40,12 @@ impl Default for ColabConfig {
             _ => vec!["L4".into(), "T4".into()],
         };
         let asr_model =
-            env_non_empty("FRAMEWISE_ASR_MODEL").unwrap_or_else(|| DEFAULT_ASR_MODEL.to_string());
+            env_non_empty("SPEETO_ASR_MODEL").unwrap_or_else(|| DEFAULT_ASR_MODEL.to_string());
         let llm_model =
-            env_non_empty("FRAMEWISE_LLM_MODEL").unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string());
+            env_non_empty("SPEETO_LLM_MODEL").unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string());
         let drive_dir =
-            env_non_empty("FRAMEWISE_DRIVE_DIR").unwrap_or_else(|| DEFAULT_DRIVE_DIR.to_string());
-        let exec_timeout_secs = env_non_empty("FRAMEWISE_COLAB_TIMEOUT")
+            env_non_empty("SPEETO_DRIVE_DIR").unwrap_or_else(|| DEFAULT_DRIVE_DIR.to_string());
+        let exec_timeout_secs = env_non_empty("SPEETO_COLAB_TIMEOUT")
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|&secs| secs >= 60)
             .unwrap_or(420);
@@ -54,6 +57,9 @@ impl Default for ColabConfig {
             llm_model,
             hf_token: resolve_hf_token(),
             drive_dir,
+            drive_enabled: false,
+            drive_folder: DEFAULT_DRIVE_FOLDER.to_string(),
+            rclone_config: None,
             exec_timeout_secs,
         }
     }
@@ -66,38 +72,68 @@ fn env_non_empty(key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub fn resolve_hf_token() -> Option<String> {
-    if let Some(token) = env_non_empty("FRAMEWISE_HF_TOKEN").or_else(|| env_non_empty("HF_TOKEN")) {
-        return Some(token);
+pub fn resolve_hf_token_with_source() -> Option<(String, String)> {
+    if let Some(token) = env_non_empty("SPEETO_HF_TOKEN") {
+        return Some((token, "SPEETO_HF_TOKEN".into()));
     }
-    let mut candidates = Vec::new();
+    if let Some(token) = env_non_empty("HF_TOKEN") {
+        return Some((token, "HF_TOKEN".into()));
+    }
+    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        candidates.push(PathBuf::from(xdg).join("framewise").join("hf_token"));
+        candidates.push((
+            PathBuf::from(xdg).join("speeto").join("hf_token"),
+            "~/.config/speeto/hf_token",
+        ));
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
-        candidates.push(home.join(".config/framewise/hf_token"));
-        candidates.push(home.join(".cache/huggingface/token"));
+        candidates.push((
+            home.join(".config/speeto/hf_token"),
+            "~/.config/speeto/hf_token",
+        ));
+        candidates.push((
+            home.join(".cache/huggingface/token"),
+            "~/.cache/huggingface/token",
+        ));
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        candidates.push(PathBuf::from(appdata).join("framewise").join("hf_token"));
+        candidates.push((
+            PathBuf::from(appdata).join("speeto").join("hf_token"),
+            "%APPDATA%/speeto/hf_token",
+        ));
     }
-    for path in candidates {
+    for (path, label) in candidates {
         if let Ok(raw) = fs::read_to_string(path) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some((trimmed.to_string(), label.into()));
             }
         }
     }
     None
 }
 
-pub fn find_colab_binary() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("FRAMEWISE_COLAB") {
+pub fn resolve_hf_token() -> Option<String> {
+    resolve_hf_token_with_source().map(|(token, _)| token)
+}
+
+pub fn find_colab_binary_in(root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("SPEETO_COLAB") {
         let path = PathBuf::from(custom);
         if path.is_file() {
             return Some(path);
+        }
+    }
+    if let Some(root) = root {
+        let name = if cfg!(windows) { "colab.exe" } else { "colab" };
+        for candidate in [
+            root.join("bin").join(name),
+            root.join("tools").join("colab-venv").join("bin").join(name),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
@@ -115,6 +151,10 @@ pub fn find_colab_binary() -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn find_colab_binary() -> Option<PathBuf> {
+    find_colab_binary_in(None)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -135,7 +175,7 @@ impl ColabCli {
     }
 
     fn verbose() -> bool {
-        std::env::var_os("FRAMEWISE_COLAB_VERBOSE").is_some()
+        std::env::var_os("SPEETO_COLAB_VERBOSE").is_some()
     }
 
     fn session_name(run: &RunId<'_>) -> String {
@@ -156,7 +196,7 @@ impl ColabCli {
             .take(48)
             .collect();
         let suffix = if clean.is_empty() { "job" } else { &clean };
-        format!("/content/framewise/{suffix}")
+        format!("/content/speeto/{suffix}")
     }
 
     fn run_cli(
@@ -406,13 +446,83 @@ impl InferenceProvider for ColabCli {
                         .contains("gemma4");
                 let need_bnb = probe_out.contains("need_bnb=1");
                 let need_tf = is_gemma4 && probe_out.contains("need_tf=1");
-                let has_wheels = probe_out.contains("has_wheels=1");
+                let mut has_wheels = probe_out.contains("has_wheels=1");
+                let mut effective_wheels_dir = wheels_dir;
+
+                let use_rclone = self.config.drive_enabled
+                    && self
+                        .config
+                        .rclone_config
+                        .as_ref()
+                        .is_some_and(|path| path.is_file());
 
                 self.upload_file(
                     &session,
                     request.audio_artifact,
                     &format!("{remote_dir}/audio.flac"),
                 )?;
+
+                if use_rclone {
+                    if let Some(conf_path) = &self.config.rclone_config {
+                        self.upload_file(
+                            &session,
+                            conf_path,
+                            &format!("{remote_dir}/.rclone.conf"),
+                        )?;
+                        if !has_wheels {
+                            let drive_folder = self.config.drive_folder.trim().trim_matches('/');
+                            let folder = if drive_folder.is_empty() {
+                                DEFAULT_DRIVE_FOLDER
+                            } else {
+                                drive_folder
+                            };
+                            let rclone_setup = format!(
+                                concat!(
+                                    "import io, os, shutil, subprocess, urllib.request, zipfile\n",
+                                    "conf = {conf:?}\n",
+                                    "if os.path.isfile(conf):\n",
+                                    "    os.chmod(conf, 0o600)\n",
+                                    "rclone_bin = shutil.which('rclone') or '/usr/local/bin/rclone'\n",
+                                    "if not os.path.isfile(rclone_bin):\n",
+                                    "    data = urllib.request.urlopen('https://downloads.rclone.org/rclone-current-linux-amd64.zip', timeout=60).read()\n",
+                                    "    with zipfile.ZipFile(io.BytesIO(data)) as zf:\n",
+                                    "        member = next((n for n in zf.namelist() if n.endswith('/rclone')), None)\n",
+                                    "        if member:\n",
+                                    "            with open('/usr/local/bin/rclone', 'wb') as out:\n",
+                                    "                out.write(zf.read(member))\n",
+                                    "            os.chmod('/usr/local/bin/rclone', 0o755)\n",
+                                    "            rclone_bin = '/usr/local/bin/rclone'\n",
+                                    "if os.path.isfile(rclone_bin) and os.path.isfile(conf):\n",
+                                    "    remote_wheels = f'speeto-drive:{folder}/wheels'\n",
+                                    "    ls = subprocess.run([rclone_bin, '--config', conf, 'lsf', remote_wheels], capture_output=True, text=True, timeout=30)\n",
+                                    "    if ls.returncode == 0 and ls.stdout.strip():\n",
+                                    "        os.makedirs('/tmp/fw_wheels', exist_ok=True)\n",
+                                    "        cp = subprocess.run([rclone_bin, '--config', conf, 'copy', '--transfers', '8', '--fast-list', remote_wheels, '/tmp/fw_wheels'], capture_output=True, text=True, timeout=180)\n",
+                                    "        if cp.returncode == 0:\n",
+                                    "            print('[fw:wheels] rclone_ready=1')\n",
+                                ),
+                                conf = format!("{remote_dir}/.rclone.conf"),
+                                folder = folder,
+                            );
+                            if let Ok((out, _)) = self.run_cli(
+                                &[
+                                    "exec".into(),
+                                    "-s".into(),
+                                    session.clone(),
+                                    "--timeout".into(),
+                                    "240".into(),
+                                ],
+                                Some(&rclone_setup),
+                                &[],
+                            ) {
+                                if out.contains("rclone_ready=1") {
+                                    has_wheels = true;
+                                    effective_wheels_dir = "/tmp/fw_wheels".to_string();
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if let Some(token) = &self.config.hf_token {
                     let mut token_file = tempfile::NamedTempFile::new()?;
@@ -444,6 +554,9 @@ impl InferenceProvider for ColabCli {
                     "asrModel": self.config.asr_model,
                     "llmModel": self.config.llm_model,
                     "driveDir": self.config.drive_dir,
+                    "driveEnabled": self.config.drive_enabled,
+                    "driveFolder": self.config.drive_folder,
+                    "rcloneRemote": crate::tools::RCLONE_REMOTE_NAME,
                 });
                 serde_json::to_writer_pretty(config_file.as_file_mut(), &payload)?;
                 config_file.as_file().sync_all()?;
@@ -498,7 +611,7 @@ impl InferenceProvider for ColabCli {
                                 "print('[fw:install] Installed packages using Drive wheelhouse.')\n",
                             ),
                             pkg_json = pkg_json,
-                            wheels_dir = wheels_dir,
+                            wheels_dir = effective_wheels_dir,
                         );
                         if let Err(err) = self.run_cli(
                             &[
@@ -640,7 +753,7 @@ impl InferenceProvider for ColabCli {
 
 /// Switches cleanly between real Google Colab CLI and MockColab at runtime.
 pub struct SwitchableProvider {
-    colab: Option<ColabCli>,
+    colab: std::sync::RwLock<Option<ColabCli>>,
     mock: MockColab,
     live: AtomicBool,
 }
@@ -654,7 +767,7 @@ impl SwitchableProvider {
                 ..ColabConfig::default()
             })
         });
-        let preferred = std::env::var("FRAMEWISE_PROVIDER")
+        let preferred = std::env::var("SPEETO_PROVIDER")
             .unwrap_or_default()
             .to_ascii_lowercase();
         let live = match preferred.as_str() {
@@ -663,7 +776,7 @@ impl SwitchableProvider {
             _ => colab.is_some(),
         };
         Self {
-            colab,
+            colab: std::sync::RwLock::new(colab),
             mock: MockColab,
             live: AtomicBool::new(live),
         }
@@ -672,56 +785,118 @@ impl SwitchableProvider {
     pub fn with_colab(colab: Option<ColabCli>, live: bool) -> Self {
         let effective = live && colab.is_some();
         Self {
-            colab,
+            colab: std::sync::RwLock::new(colab),
             mock: MockColab,
             live: AtomicBool::new(effective),
         }
     }
 
-    fn active(&self) -> &dyn InferenceProvider {
-        if self.live.load(Ordering::Relaxed) {
-            if let Some(colab) = &self.colab {
-                return colab;
-            }
+    fn current_colab(&self) -> Option<ColabCli> {
+        if !self.live.load(Ordering::Relaxed) {
+            return None;
         }
-        &self.mock
+        self.colab
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
     }
 }
 
 impl InferenceProvider for SwitchableProvider {
     fn name(&self) -> &'static str {
-        self.active().name()
+        if self.current_colab().is_some() {
+            "Google Colab CLI"
+        } else {
+            self.mock.name()
+        }
     }
 
     fn is_live(&self) -> bool {
-        self.colab.is_some() && self.live.load(Ordering::Relaxed)
+        self.live.load(Ordering::Relaxed)
+            && self.colab.read().ok().is_some_and(|guard| guard.is_some())
     }
 
     fn can_toggle_live(&self) -> bool {
-        self.colab.is_some()
+        self.colab.read().ok().is_some_and(|guard| guard.is_some())
     }
 
     fn set_live(&self, live: bool) -> bool {
-        if live && self.colab.is_none() {
+        if live && !self.can_toggle_live() {
             return false;
         }
         self.live.store(live, Ordering::Relaxed);
         true
     }
 
+    fn reload_colab(&self, reload: ColabReload) {
+        let next = find_colab_binary_in(reload.root.as_deref()).map(|binary| {
+            let mut cfg = ColabConfig {
+                binary,
+                ..ColabConfig::default()
+            };
+            if let Some(gpus) = reload.gpu_candidates {
+                if !gpus.is_empty() {
+                    cfg.gpu_candidates = gpus;
+                }
+            }
+            if let Some(model) = reload.llm_model {
+                if !model.trim().is_empty() {
+                    cfg.llm_model = model;
+                }
+            }
+            cfg.hf_token = reload.hf_token.or_else(resolve_hf_token);
+            if let Some(enabled) = reload.drive_enabled {
+                cfg.drive_enabled = enabled;
+            }
+            if let Some(folder) = reload.drive_folder {
+                let clean = folder.trim().trim_matches('/');
+                if !clean.is_empty() {
+                    cfg.drive_folder = clean.to_string();
+                }
+            }
+            cfg.rclone_config = reload.rclone_config;
+            ColabCli::new(cfg)
+        });
+        if let Ok(mut guard) = self.colab.write() {
+            let had_none = guard.is_none();
+            *guard = next;
+            if guard.is_none() {
+                self.live.store(false, Ordering::Relaxed);
+            } else if had_none {
+                // Keep live flag untouched so installing the CLI never unexpectedly flips mode.
+            }
+        }
+    }
+
     fn start(&self, run: RunId<'_>) -> Result<()> {
-        self.active().start(run)
+        if let Some(colab) = self.current_colab() {
+            colab.start(run)
+        } else {
+            self.mock.start(run)
+        }
     }
 
     fn next_batch(&self, request: BatchRequest<'_>) -> Result<Batch> {
-        self.active().next_batch(request)
+        if let Some(colab) = self.current_colab() {
+            colab.next_batch(request)
+        } else {
+            self.mock.next_batch(request)
+        }
     }
 
     fn stop(&self, run: RunId<'_>) -> Result<bool> {
-        self.active().stop(run)
+        if let Some(colab) = self.current_colab() {
+            colab.stop(run)
+        } else {
+            self.mock.stop(run)
+        }
     }
 
     fn reconcile(&self, run: RunId<'_>) -> Result<bool> {
-        self.active().reconcile(run)
+        if let Some(colab) = self.current_colab() {
+            colab.reconcile(run)
+        } else {
+            self.mock.reconcile(run)
+        }
     }
 }

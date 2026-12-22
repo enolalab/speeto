@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Speeto
+GenericName=Video Localizer
+Comment=Localize recorded lectures with synchronized subtitles, review, and narration
+Exec=speeto %F
+Icon=speeto
+Terminal=false
+Categories=AudioVideo;Video;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;audio/mpeg;audio/wav;audio/flac;audio/mp4;audio/ogg;
+StartupWMClass=speeto

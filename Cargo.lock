@@ -1223,19 +1223,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "framewise"
-version = "0.1.0"
-dependencies = [
- "directories",
- "gstreamer",
- "iced",
- "iced_video_player",
- "localizer-core",
- "rfd",
- "tokio",
-]
-
-[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3978,6 +3965,19 @@ dependencies = [
  "web-sys",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "speeto"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "gstreamer",
+ "iced",
+ "iced_video_player",
+ "localizer-core",
+ "rfd",
+ "tokio",
 ]
 
 [[package]]

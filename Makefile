@@ -1,19 +1,21 @@
-.PHONY: help deps doctor _check-desktop-deps run run-colab run-mock build release run-release check check-core test-ignored e2e clean
+.PHONY: help deps doctor _check-desktop-deps run run-colab run-mock build release run-release package-deb package-appimage check check-core test-ignored e2e clean
 
 CARGO ?= cargo
-FRAMEWISE_GPU ?= L4,T4
-OUT ?= /tmp/framewise-e2e
+SPEETO_GPU ?= L4,T4
+OUT ?= /tmp/speeto-e2e
 
 help:
-	@echo "Framewise — lệnh Make cho Linux"
+	@echo "Speeto — lệnh Make cho Linux"
 	@echo ""
 	@echo "  make deps          Cài thư viện hệ thống Ubuntu/Debian (GTK3, GStreamer, FFmpeg)"
 	@echo "  make doctor        Kiểm tra các thư viện và công cụ trên máy"
 	@echo "  make run           Chạy ứng dụng desktop (tự dùng Google Colab CLI nếu có)"
 	@echo "  make run-colab     Chạy ứng dụng desktop ở chế độ Google Colab GPU thật (có log)"
 	@echo "  make run-mock      Chạy ứng dụng desktop ở chế độ mô phỏng (0 CU)"
-	@echo "  make release       Build bản release (target/release/framewise)"
-	@echo "  make run-release   Build và chạy bản release"
+	@echo "  make release          Build bản release (target/release/speeto)"
+	@echo "  make run-release      Build và chạy bản release"
+	@echo "  make package-deb      Đóng gói Linux .deb vào dist/"
+	@echo "  make package-appimage Tạo AppDir / AppImage Linux vào dist/"
 	@echo "  make check         Chạy fmt + clippy + test toàn bộ workspace"
 	@echo "  make check-core    Chạy fmt + clippy + test riêng localizer-core (không cần GStreamer)"
 	@echo "  make test-ignored  Chạy integration test với FFmpeg & GStreamer thật"
@@ -33,7 +35,7 @@ deps:
 		ffmpeg
 
 doctor:
-	@echo "=== Kiểm tra môi trường Linux cho Framewise ==="
+	@echo "=== Kiểm tra môi trường Linux cho Speeto ==="
 	@for pkg in gtk+-3.0 gstreamer-1.0 gstreamer-video-1.0 gstreamer-app-1.0; do \
 		printf "  %-24s " "$$pkg"; \
 		if pkg-config --exists "$$pkg" 2>/dev/null; then \
@@ -42,12 +44,12 @@ doctor:
 			echo "THIẾU (chạy: make deps)"; \
 		fi; \
 	done
-	@for bin in cargo ffmpeg ffprobe colab; do \
+	@for bin in cargo ffmpeg ffprobe colab yt-dlp rclone; do \
 		printf "  %-24s " "$$bin"; \
 		if command -v "$$bin" >/dev/null 2>&1; then \
 			echo "OK ($$(command -v "$$bin"))"; \
-		elif [ "$$bin" = "colab" ] && [ -x "$$HOME/.local/bin/colab" ]; then \
-			echo "OK ($$HOME/.local/bin/colab)"; \
+		elif [ -x "$$HOME/.local/bin/$$bin" ]; then \
+			echo "OK ($$HOME/.local/bin/$$bin)"; \
 		else \
 			echo "THIẾU"; \
 		fi; \
@@ -60,23 +62,29 @@ _check-desktop-deps:
 	fi
 
 run: _check-desktop-deps
-	$(CARGO) run --locked -p framewise
+	$(CARGO) run --locked -p speeto
 
 run-colab: _check-desktop-deps
-	FRAMEWISE_PROVIDER=colab FRAMEWISE_COLAB_VERBOSE=1 FRAMEWISE_COLAB_GPU=$(FRAMEWISE_GPU) \
-		$(CARGO) run --locked -p framewise
+	SPEETO_PROVIDER=colab SPEETO_COLAB_VERBOSE=1 SPEETO_COLAB_GPU=$(SPEETO_GPU) \
+		$(CARGO) run --locked -p speeto
 
 run-mock: _check-desktop-deps
-	FRAMEWISE_PROVIDER=mock $(CARGO) run --locked -p framewise
+	SPEETO_PROVIDER=mock $(CARGO) run --locked -p speeto
 
 build: _check-desktop-deps
-	$(CARGO) build --locked -p framewise
+	$(CARGO) build --locked -p speeto
 
 release: _check-desktop-deps
-	$(CARGO) build --locked --release -p framewise
+	$(CARGO) build --locked --release -p speeto
 
 run-release: _check-desktop-deps
-	$(CARGO) run --locked --release -p framewise
+	$(CARGO) run --locked --release -p speeto
+
+package-deb: release
+	./packaging/linux/build-deb.sh --skip-build
+
+package-appimage: release
+	./packaging/linux/build-appimage.sh --skip-build
 
 check: _check-desktop-deps
 	$(CARGO) fmt --all -- --check
@@ -93,10 +101,10 @@ test-ignored: _check-desktop-deps
 
 e2e:
 	@if [ -z "$(MEDIA)" ]; then \
-		echo "Cách dùng: make e2e MEDIA=/duong/dan/video.mp4 [OUT=/tmp/framewise-e2e] [TITLE='Tên bài giảng']"; \
+		echo "Cách dùng: make e2e MEDIA=/duong/dan/video.mp4 [OUT=/tmp/speeto-e2e] [TITLE='Tên bài giảng']"; \
 		exit 1; \
 	fi
-	FRAMEWISE_COLAB_VERBOSE=1 FRAMEWISE_COLAB_GPU=$(FRAMEWISE_GPU) \
+	SPEETO_COLAB_VERBOSE=1 SPEETO_COLAB_GPU=$(SPEETO_GPU) \
 		$(CARGO) run --locked -p localizer-core --example colab_e2e -- "$(MEDIA)" "$(OUT)" $(if $(TITLE),"$(TITLE)",)
 
 clean:

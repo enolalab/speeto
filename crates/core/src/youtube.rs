@@ -21,25 +21,38 @@ pub struct YoutubePlaylist {
     pub entries: Vec<YoutubeItem>,
 }
 
-pub fn find_yt_dlp() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("FRAMEWISE_YT_DLP") {
+pub fn find_yt_dlp_in(root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("SPEETO_YT_DLP") {
         let path = PathBuf::from(custom);
         if path.is_file() {
             return Some(path);
         }
     }
+    let name = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    if let Some(root) = root {
+        for candidate in [
+            root.join("bin").join(name),
+            root.join("tools")
+                .join("yt-dlp-venv")
+                .join("bin")
+                .join(name),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
     if let Some(home) = std::env::var_os("HOME") {
-        let candidate = PathBuf::from(home).join(".local/bin/yt-dlp");
+        let candidate = PathBuf::from(home).join(".local/bin").join(name);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
-        let name = if cfg!(windows) {
-            "yt-dlp.exe"
-        } else {
-            "yt-dlp"
-        };
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(name);
             if candidate.is_file() {
@@ -48,6 +61,10 @@ pub fn find_yt_dlp() -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn find_yt_dlp() -> Option<PathBuf> {
+    find_yt_dlp_in(None)
 }
 
 pub fn validate_youtube_url(raw: &str) -> Result<String> {
@@ -190,9 +207,13 @@ fn parse_dump_json(raw_json: &str, fallback_url: &str) -> Result<YoutubePlaylist
 }
 
 pub fn probe_playlist(raw_url: &str) -> Result<YoutubePlaylist> {
+    probe_playlist_in(raw_url, None)
+}
+
+pub fn probe_playlist_in(raw_url: &str, root: Option<&Path>) -> Result<YoutubePlaylist> {
     let url = validate_youtube_url(raw_url)?;
-    let bin = find_yt_dlp().ok_or(Error::Unavailable(
-        "Chưa tìm thấy yt-dlp trên máy. Hãy cài yt-dlp (hoặc đặt FRAMEWISE_YT_DLP) để nhập từ YouTube.",
+    let bin = find_yt_dlp_in(root).ok_or(Error::Unavailable(
+        "Chưa tìm thấy yt-dlp trên máy. Hãy cài yt-dlp (hoặc đặt SPEETO_YT_DLP) để nhập từ YouTube.",
     ))?;
     let output = Command::new(bin)
         .args([
@@ -238,8 +259,16 @@ fn sanitize_slug(text: &str, max_chars: usize) -> String {
 }
 
 pub fn download_video(item: &YoutubeItem, dest_dir: &Path) -> Result<PathBuf> {
+    download_video_in(item, dest_dir, None)
+}
+
+pub fn download_video_in(
+    item: &YoutubeItem,
+    dest_dir: &Path,
+    root: Option<&Path>,
+) -> Result<PathBuf> {
     let url = validate_youtube_url(&item.url)?;
-    let bin = find_yt_dlp().ok_or(Error::Unavailable(
+    let bin = find_yt_dlp_in(root).ok_or(Error::Unavailable(
         "Chưa tìm thấy yt-dlp trên máy. Hãy cài yt-dlp để tải video YouTube.",
     ))?;
     fs::create_dir_all(dest_dir)?;

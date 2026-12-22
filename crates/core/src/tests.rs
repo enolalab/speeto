@@ -50,8 +50,13 @@ fn language_preferences_persist_and_apply_to_new_imports() {
         ui_lang: Language::Kr,
         default_source_lang: SourceLanguage::Fr,
         default_target_lang: Language::Br,
+        colab_gpu: ColabGpuOrder::T4ThenL4,
+        llm_model: LlmModelPreset::Gemma4E4b,
+        drive_enabled: true,
+        drive_folder: "SpeetoCache".into(),
+        onboarding_dismissed: true,
     };
-    service.save_prefs(prefs).unwrap();
+    service.save_prefs(prefs.clone()).unwrap();
     drop(service);
 
     let service = open(dir.path());
@@ -822,4 +827,52 @@ fn glossary_crud_persists_across_reopen_and_migrates_v1_to_v2() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].id, created.id);
     assert!(reopened.delete_glossary("missing-id").is_err());
+}
+
+#[test]
+fn prefs_backward_compat_and_switchable_provider_reload() {
+    let legacy: Prefs = serde_json::from_str(
+        r#"{"uiLang":"en","defaultSourceLang":"en","defaultTargetLang":"vi"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.ui_lang, Language::En);
+    assert_eq!(legacy.colab_gpu, ColabGpuOrder::L4ThenT4);
+    assert_eq!(legacy.llm_model, LlmModelPreset::Gemma4_12B);
+    assert!(!legacy.drive_enabled);
+    assert_eq!(legacy.drive_folder, DEFAULT_DRIVE_FOLDER);
+    assert!(!legacy.onboarding_dismissed);
+
+    let updated = Prefs {
+        onboarding_dismissed: true,
+        ..legacy
+    };
+    let encoded = serde_json::to_string(&updated).unwrap();
+    let decoded: Prefs = serde_json::from_str(&encoded).unwrap();
+    assert!(decoded.onboarding_dismissed);
+
+    use crate::colab::SwitchableProvider;
+    let provider = SwitchableProvider::with_colab(None, false);
+    assert!(!provider.can_toggle_live());
+    assert!(!provider.is_live());
+
+    // Create a fake colab executable inside a temp root directory and verify reload discovers it.
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_colab = bin_dir.join(if cfg!(windows) { "colab.exe" } else { "colab" });
+    std::fs::write(&fake_colab, "#!/bin/sh\necho ok\n").unwrap();
+    provider.reload_colab(ColabReload {
+        root: Some(dir.path().to_path_buf()),
+        gpu_candidates: Some(ColabGpuOrder::T4ThenL4.candidates()),
+        llm_model: Some(LlmModelPreset::Gemma4E4b.repo_id().into()),
+        hf_token: Some("hf_testtoken".into()),
+        drive_enabled: Some(true),
+        drive_folder: Some("MyCache".into()),
+        rclone_config: None,
+    });
+    // Installing CLI makes live toggle available without silently flipping simulation mode on.
+    assert!(provider.can_toggle_live());
+    assert!(!provider.is_live());
+    assert!(provider.set_live(true));
+    assert!(provider.is_live());
 }

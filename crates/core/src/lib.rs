@@ -4,6 +4,7 @@ pub mod export;
 pub mod media;
 pub mod model;
 pub mod provider;
+pub mod tools;
 pub mod youtube;
 
 use media::{read_subtitles, validate_media_path, MediaProcessor};
@@ -67,6 +68,7 @@ impl Record {
 
 pub struct Localizer {
     db: Mutex<Connection>,
+    pending_colab_login: Mutex<Option<tools::PendingColabLogin>>,
     advancing: AtomicBool,
     _instance: File,
     root: PathBuf,
@@ -123,7 +125,7 @@ impl Localizer {
             .open(root.join("instance.lock"))?;
         instance
             .try_lock()
-            .map_err(|_| Error::Unavailable("Framewise đang mở trong một phiên khác."))?;
+            .map_err(|_| Error::Unavailable("Speeto đang mở trong một phiên khác."))?;
         fs::create_dir_all(root.join("objects"))?;
         let mut db = Connection::open(root.join("state.sqlite3"))?;
         db.execute_batch(
@@ -147,12 +149,16 @@ impl Localizer {
         }
         let service = Self {
             db: Mutex::new(db),
+            pending_colab_login: Mutex::new(None),
             advancing: AtomicBool::new(false),
             _instance: instance,
             root,
             media,
             provider,
         };
+        let prefs = service.prefs();
+        service.media.reload(Some(&service.root));
+        service.sync_provider_prefs(&prefs);
         service.recover_interrupted()?;
         Ok(service)
     }
@@ -225,7 +231,37 @@ impl Localizer {
         temp.as_file().sync_all()?;
         temp.persist(self.root.join("prefs.json"))
             .map_err(|error| error.error)?;
+        self.sync_provider_prefs(&prefs);
         Ok(prefs)
+    }
+
+    fn sync_provider_prefs(&self, prefs: &Prefs) {
+        let gpu = if std::env::var_os("SPEETO_COLAB_GPU").is_some_and(|v| !v.is_empty()) {
+            None
+        } else {
+            Some(prefs.colab_gpu.candidates())
+        };
+        let llm = if std::env::var_os("SPEETO_LLM_MODEL").is_some_and(|v| !v.is_empty()) {
+            None
+        } else {
+            Some(prefs.llm_model.repo_id().to_string())
+        };
+        let rclone_config = if prefs.drive_enabled {
+            tools::default_rclone_config_path()
+                .ok()
+                .filter(|path| path.is_file())
+        } else {
+            None
+        };
+        self.provider.reload_colab(ColabReload {
+            root: Some(self.root.clone()),
+            gpu_candidates: gpu,
+            llm_model: llm,
+            hf_token: colab::resolve_hf_token(),
+            drive_enabled: Some(prefs.drive_enabled),
+            drive_folder: Some(prefs.drive_folder.clone()),
+            rclone_config,
+        });
     }
 
     pub fn health(&self) -> Health {
@@ -237,8 +273,136 @@ impl Localizer {
             mode: "desktop".into(),
             colab_cli: self.provider.can_toggle_live() || self.provider.is_live(),
             live_provider: self.provider.is_live(),
-            yt_dlp: youtube::find_yt_dlp().is_some(),
+            yt_dlp: youtube::find_yt_dlp_in(Some(&self.root)).is_some(),
         }
+    }
+
+    pub fn tools_status(&self) -> ToolsStatus {
+        let prefs = self.prefs();
+        tools::inspect_tools(&self.root, &prefs.drive_folder)
+    }
+
+    pub fn install_rclone(&self) -> Result<(String, ToolsStatus)> {
+        let version = tools::install_or_update_rclone(&self.root)?;
+        Ok((version, self.tools_status()))
+    }
+
+    pub fn connect_google_drive(&self) -> Result<(Prefs, ToolsStatus)> {
+        let mut prefs = self.prefs();
+        tools::connect_google_drive(&self.root, &prefs.drive_folder)?;
+        prefs.drive_enabled = true;
+        let saved = self.save_prefs(prefs)?;
+        let status = tools::inspect_tools(&self.root, &saved.drive_folder);
+        Ok((saved, status))
+    }
+
+    pub fn disconnect_google_drive(&self) -> Result<(Prefs, ToolsStatus)> {
+        let mut prefs = self.prefs();
+        tools::disconnect_google_drive(&self.root, &prefs.drive_folder)?;
+        prefs.drive_enabled = false;
+        let saved = self.save_prefs(prefs)?;
+        let status = tools::inspect_tools(&self.root, &saved.drive_folder);
+        Ok((saved, status))
+    }
+
+    pub fn warm_drive_cache(&self) -> Result<ToolsStatus> {
+        let prefs = self.prefs();
+        let llm_model = prefs.llm_model.repo_id();
+        let drive = tools::warm_drive_cache(&self.root, &prefs.drive_folder, llm_model)?;
+        let mut status = self.tools_status();
+        status.drive = drive;
+        Ok(status)
+    }
+
+    pub fn install_colab(&self) -> Result<(String, ToolsStatus, Health)> {
+        let version = tools::install_or_update_colab(&self.root)?;
+        let prefs = self.prefs();
+        self.sync_provider_prefs(&prefs);
+        let status = self.tools_status();
+        let health = self.health();
+        Ok((version, status, health))
+    }
+
+    pub fn install_yt_dlp(&self) -> Result<(String, ToolsStatus, Health)> {
+        let version = tools::install_or_update_yt_dlp(&self.root)?;
+        let status = self.tools_status();
+        let health = self.health();
+        Ok((version, status, health))
+    }
+
+    pub fn install_ffmpeg(&self) -> Result<(String, ToolsStatus, Health)> {
+        let version = tools::install_or_update_ffmpeg(&self.root)?;
+        self.media.reload(Some(&self.root));
+        let status = self.tools_status();
+        let health = self.health();
+        Ok((version, status, health))
+    }
+
+    pub fn start_colab_login(&self) -> Result<ColabLoginStart> {
+        self.cancel_colab_login();
+        let (outcome, pending) = tools::start_colab_login(&self.root)?;
+        if let Some(pending) = pending {
+            if let Ok(mut guard) = self.pending_colab_login.lock() {
+                *guard = Some(pending);
+            }
+        }
+        Ok(outcome)
+    }
+
+    pub fn finish_colab_login(&self, code: &str) -> Result<ToolsStatus> {
+        let pending = self
+            .pending_colab_login
+            .lock()
+            .map_err(|_| Error::Unavailable("Phiên đăng nhập đang bận."))?
+            .take()
+            .ok_or_else(|| Error::Invalid("Không có phiên đăng nhập Google đang chờ.".into()))?;
+        tools::finish_colab_login(pending, code)?;
+        let prefs = self.prefs();
+        self.sync_provider_prefs(&prefs);
+        Ok(self.tools_status())
+    }
+
+    pub fn cancel_colab_login(&self) {
+        if let Ok(mut guard) = self.pending_colab_login.lock() {
+            guard.take();
+        }
+    }
+
+    pub fn logout_colab(&self) -> Result<ToolsStatus> {
+        self.cancel_colab_login();
+        tools::logout_colab(&self.root)?;
+        Ok(self.tools_status())
+    }
+
+    pub fn stop_colab_session(&self, name: &str) -> Result<ToolsStatus> {
+        tools::stop_colab_session(&self.root, name)?;
+        Ok(self.tools_status())
+    }
+
+    pub fn save_and_verify_hf_token(&self, token: &str) -> Result<(String, ToolsStatus)> {
+        let username = tools::verify_hf_token(token)?;
+        tools::save_hf_token(token)?;
+        let prefs = self.prefs();
+        self.sync_provider_prefs(&prefs);
+        let mut status = self.tools_status();
+        status.hf.username = Some(username.clone());
+        Ok((username, status))
+    }
+
+    pub fn verify_saved_hf_token(&self) -> Result<(String, ToolsStatus)> {
+        let (token, _) = colab::resolve_hf_token_with_source()
+            .ok_or_else(|| Error::Invalid("Chưa có token Hugging Face được lưu.".into()))?;
+        let username = tools::verify_hf_token(&token)?;
+        let mut status = self.tools_status();
+        status.hf.username = Some(username.clone());
+        Ok((username, status))
+    }
+
+    pub fn clear_hf_token(&self) -> Result<ToolsStatus> {
+        tools::clear_hf_token()?;
+        let prefs = self.prefs();
+        self.sync_provider_prefs(&prefs);
+        Ok(self.tools_status())
     }
 
     pub fn set_live_provider(&self, live: bool) -> Result<Health> {
@@ -414,7 +578,7 @@ impl Localizer {
     }
 
     pub fn probe_youtube(&self, url: &str) -> Result<youtube::YoutubePlaylist> {
-        youtube::probe_playlist(url)
+        youtube::probe_playlist_in(url, Some(&self.root))
     }
 
     pub fn import_youtube_item(
@@ -423,7 +587,7 @@ impl Localizer {
         playlist_size: usize,
     ) -> Result<Job> {
         let downloads_dir = self.root.join("downloads");
-        let path = youtube::download_video(item, &downloads_dir)?;
+        let path = youtube::download_video_in(item, &downloads_dir, Some(&self.root))?;
         let job = self.import(&path)?;
         let mut settings = job.settings.clone();
         let clean_title = if playlist_size > 1 {
@@ -1382,7 +1546,7 @@ impl Localizer {
         let stem = stem.trim_matches('-');
         let stem = if stem.is_empty() { "bai-giang" } else { stem };
         let filename = format!(
-            "framewise-{stem}.{}.mp4",
+            "speeto-{stem}.{}.mp4",
             job.settings.target_lang.file_suffix()
         );
         let directory = directory.canonicalize()?;
@@ -1400,7 +1564,8 @@ impl Localizer {
         } else {
             None
         };
-        export::render_burned_video(
+        export::render_burned_video_in(
+            Some(&self.root),
             &source,
             &export::srt_content(&job, max_line),
             &destination,

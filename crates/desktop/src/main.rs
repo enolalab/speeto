@@ -14,7 +14,7 @@ use state::App;
 
 fn main() -> iced::Result {
     iced::application(
-        |app: &App| format!("Framewise — {}", app.tr("Video Localizer")),
+        |app: &App| format!("Speeto — {}", app.tr("Video Localizer")),
         App::update,
         view::render,
     )

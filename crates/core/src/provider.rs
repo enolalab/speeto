@@ -1,4 +1,4 @@
-use crate::model::{Finding, Language, Scenario, Segment, Settings, SubtitleCue};
+use crate::model::{ColabReload, Finding, Language, Scenario, Segment, Settings, SubtitleCue};
 use crate::Result;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,7 @@ pub trait InferenceProvider: Send + Sync {
     fn set_live(&self, _live: bool) -> bool {
         false
     }
+    fn reload_colab(&self, _reload: ColabReload) {}
     fn start(&self, run: RunId<'_>) -> Result<()>;
     fn next_batch(&self, request: BatchRequest<'_>) -> Result<Batch>;
     fn stop(&self, run: RunId<'_>) -> Result<bool>;

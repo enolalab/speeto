@@ -164,7 +164,7 @@ pub struct BatchDraft {
 }
 
 impl BatchDraft {
-    pub fn new(selected_ids: Vec<String>, prefs: Prefs) -> Self {
+    pub fn new(selected_ids: Vec<String>, prefs: &Prefs) -> Self {
         Self {
             selected_ids,
             domain: "Giáo dục tổng quát".into(),
@@ -283,6 +283,11 @@ pub enum Modal {
         id: String,
         name: String,
     },
+    ColabLogin {
+        url: String,
+        code: String,
+    },
+    Onboarding,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -300,6 +305,8 @@ pub enum Message {
     UiLanguage(Language),
     DefaultSourceLanguage(SourceLanguage),
     DefaultTargetLanguage(Language),
+    DefaultColabGpu(ColabGpuOrder),
+    DefaultLlmModel(LlmModelPreset),
     Go(Page),
     Open(String),
     Search(String),
@@ -400,6 +407,42 @@ pub enum Message {
     ClearDraftGlossary,
     ApplyGlossaryToBatch(String),
     ClearBatchGlossary,
+    RefreshTools,
+    ToolsLoaded(ToolsStatus),
+    InstallColab,
+    ColabInstalled(Reply<(String, ToolsStatus, Health)>),
+    StartColabLogin,
+    ColabLoginStarted(Reply<ColabLoginStart>),
+    ColabLoginCode(String),
+    OpenColabLoginUrl(String),
+    SubmitColabLogin,
+    ColabLoginFinished(Reply<ToolsStatus>),
+    CancelColabLogin,
+    LogoutColab,
+    StopColabSession(String),
+    ColabActionDone(String, Reply<ToolsStatus>),
+    HfTokenInput(String),
+    SaveHfToken,
+    VerifyHfToken,
+    ClearHfToken,
+    HfTokenVerified(Reply<(String, ToolsStatus)>),
+    InstallYtDlp,
+    YtDlpInstalled(Reply<(String, ToolsStatus, Health)>),
+    InstallFfmpeg,
+    FfmpegInstalled(Reply<(String, ToolsStatus, Health)>),
+    OpenOnboarding,
+    DismissOnboarding(bool),
+    OnboardingGoSettings,
+    DriveEnabled(bool),
+    DriveFolderInput(String),
+    SaveDriveFolder,
+    InstallRclone,
+    RcloneInstalled(Reply<(String, ToolsStatus)>),
+    ConnectGoogleDrive,
+    DisconnectGoogleDrive,
+    DriveConnectionChanged(String, Reply<(Prefs, ToolsStatus)>),
+    WarmDriveCache,
+    DriveCacheWarmed(Reply<ToolsStatus>),
 }
 
 pub struct App {
@@ -442,6 +485,10 @@ pub struct App {
     pub term_source: String,
     pub term_target: String,
     pub editing_term: Option<usize>,
+    pub tools: Option<ToolsStatus>,
+    pub tools_busy: Option<String>,
+    pub hf_token_input: String,
+    pub drive_folder_input: String,
 }
 
 fn result<T>(value: localizer_core::Result<T>) -> Reply<T> {
@@ -467,6 +514,13 @@ fn changed(
     work: impl FnOnce() -> Reply<Option<Job>> + Send + 'static,
 ) -> Task<Message> {
     background(work, move |reply| Message::Changed(kind, Box::new(reply)))
+}
+
+fn needs_setup(health: &Health) -> bool {
+    !health.ffmpeg
+        || !health.ffprobe
+        || !health.yt_dlp
+        || (!cfg!(target_os = "windows") && !health.colab_cli)
 }
 
 pub fn translation(segment: &Segment) -> &str {
@@ -517,14 +571,14 @@ impl App {
             .ok_or("Không tìm thấy thư mục dữ liệu cục bộ.")
             .and_then(|dirs| {
                 Localizer::open(
-                    dirs.data_local_dir().join("app.framewise.localizer"),
+                    dirs.data_local_dir().join("app.speeto.localizer"),
                     Box::<Ffmpeg>::default(),
                     Box::new(SwitchableProvider::detect()),
                 )
                 .map(Arc::new)
                 .map_err(|error| match error {
                     localizer_core::Error::Unavailable(message) => message,
-                    _ => "Không thể mở thư mục hoặc SQLite của Framewise.",
+                    _ => "Không thể mở thư mục hoặc SQLite của Speeto.",
                 })
             });
         let (service, notice) = match service {
@@ -550,6 +604,7 @@ impl App {
                 )
             })
             .unwrap_or_else(Task::none);
+        let drive_folder_input = prefs.drive_folder.clone();
         (
             Self {
                 loading: service.is_some(),
@@ -591,6 +646,10 @@ impl App {
                 term_source: String::new(),
                 term_target: String::new(),
                 editing_term: None,
+                tools: None,
+                tools_busy: None,
+                hf_token_input: String::new(),
+                drive_folder_input,
             },
             task,
         )
@@ -783,7 +842,7 @@ impl App {
 
     fn save_prefs(&mut self, prefs: Prefs) {
         if let Some(service) = &self.service {
-            if let Err(error) = service.save_prefs(prefs) {
+            if let Err(error) = service.save_prefs(prefs.clone()) {
                 self.error(error.to_string());
                 return;
             }
@@ -907,18 +966,30 @@ impl App {
         match message {
             Message::UiLanguage(ui_lang) => self.save_prefs(Prefs {
                 ui_lang,
-                ..self.prefs
+                ..self.prefs.clone()
             }),
             Message::DefaultSourceLanguage(default_source_lang) => {
                 self.save_prefs(Prefs {
                     default_source_lang,
-                    ..self.prefs
+                    ..self.prefs.clone()
                 });
             }
             Message::DefaultTargetLanguage(default_target_lang) => {
                 self.save_prefs(Prefs {
                     default_target_lang,
-                    ..self.prefs
+                    ..self.prefs.clone()
+                });
+            }
+            Message::DefaultColabGpu(colab_gpu) => {
+                self.save_prefs(Prefs {
+                    colab_gpu,
+                    ..self.prefs.clone()
+                });
+            }
+            Message::DefaultLlmModel(llm_model) => {
+                self.save_prefs(Prefs {
+                    llm_model,
+                    ..self.prefs.clone()
                 });
             }
             Message::Boot(reply) => {
@@ -932,6 +1003,18 @@ impl App {
                         if let Some(job) = self.jobs.first() {
                             self.pick(job.id.clone());
                         }
+                        let should_onboard = !self.prefs.onboarding_dismissed
+                            && self.modal.is_none()
+                            && self.health.as_ref().is_some_and(needs_setup);
+                        if should_onboard {
+                            self.modal = Some(Modal::Onboarding);
+                            if let Some(service) = self.service.clone() {
+                                return background(
+                                    move || Ok(service.tools_status()),
+                                    |reply| Message::ToolsLoaded(reply.unwrap_or_default()),
+                                );
+                            }
+                        }
                     }
                     Err(error) => self.error(error),
                 }
@@ -943,6 +1026,14 @@ impl App {
                 self.search.clear();
                 self.nav_open = false;
                 self.notice = None;
+                if page == Page::Settings && self.tools.is_none() && self.tools_busy.is_none() {
+                    if let Some(service) = self.service.clone() {
+                        return background(
+                            move || Ok(service.tools_status()),
+                            |reply| Message::ToolsLoaded(reply.unwrap_or_default()),
+                        );
+                    }
+                }
             }
             Message::Go(_) => {}
             Message::Open(id) if !self.busy => {
@@ -1157,7 +1248,7 @@ impl App {
                     return Task::none();
                 }
                 self.notice = None;
-                self.modal = Some(Modal::Batch(BatchDraft::new(ids, self.prefs)));
+                self.modal = Some(Modal::Batch(BatchDraft::new(ids, &self.prefs)));
             }
             Message::OpenBatch => {}
             Message::ToggleBatchJob(id) => {
@@ -1893,8 +1984,20 @@ impl App {
                 }
             }
             Message::Close if !self.busy && self.modal.is_some() => {
+                let was_login = matches!(self.modal, Some(Modal::ColabLogin { .. }));
                 self.modal = None;
                 self.notice = None;
+                if was_login {
+                    if let Some(service) = self.service.clone() {
+                        return background(
+                            move || {
+                                service.cancel_colab_login();
+                                Ok(())
+                            },
+                            |_| Message::RefreshTools,
+                        );
+                    }
+                }
             }
             Message::Close if self.fullscreen => return self.update(Message::Fullscreen),
             Message::Close => {
@@ -1903,7 +2006,14 @@ impl App {
             }
             Message::Health => {
                 if let Some(service) = self.service.clone() {
-                    return Task::perform(async move { service.health() }, Message::HealthLoaded);
+                    let s2 = service.clone();
+                    return Task::batch([
+                        Task::perform(async move { service.health() }, Message::HealthLoaded),
+                        background(
+                            move || Ok(s2.tools_status()),
+                            |reply| Message::ToolsLoaded(reply.unwrap_or_default()),
+                        ),
+                    ]);
                 }
             }
             Message::HealthLoaded(health) => self.health = Some(health),
@@ -2243,6 +2353,414 @@ impl App {
                     draft.consent = false;
                 }
             }
+            Message::RefreshTools => {
+                if let Some(service) = self.service.clone() {
+                    return background(
+                        move || Ok(service.tools_status()),
+                        |reply| Message::ToolsLoaded(reply.unwrap_or_default()),
+                    );
+                }
+            }
+            Message::ToolsLoaded(status) => {
+                self.tools = Some(status);
+            }
+            Message::InstallColab if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang cài đặt / cập nhật Google Colab CLI…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.install_colab()),
+                    Message::ColabInstalled,
+                );
+            }
+            Message::InstallColab => {}
+            Message::ColabInstalled(reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok((version, status, health)) => {
+                        self.tools = Some(status);
+                        self.health = Some(health);
+                        self.success(
+                            &self.tr_args(
+                                "Đã cài đặt / cập nhật Google Colab CLI ({0}).",
+                                &[&version],
+                            ),
+                        );
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::StartColabLogin if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang mở liên kết đăng nhập Google Colab…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.start_colab_login()),
+                    Message::ColabLoginStarted,
+                );
+            }
+            Message::StartColabLogin => {}
+            Message::ColabLoginStarted(reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok(ColabLoginStart::AlreadySignedIn(colab)) => {
+                        if let Some(tools) = &mut self.tools {
+                            tools.colab = *colab;
+                        }
+                        self.success("Đã đăng nhập Google Colab.");
+                    }
+                    Ok(ColabLoginStart::NeedCode { url }) => {
+                        self.modal = Some(Modal::ColabLogin {
+                            url,
+                            code: String::new(),
+                        });
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::ColabLoginCode(value) => {
+                if let Some(Modal::ColabLogin { code, .. }) = &mut self.modal {
+                    *code = value;
+                }
+            }
+            Message::OpenColabLoginUrl(url) => {
+                return background(
+                    move || result(localizer_core::tools::open_url_in_browser(&url)),
+                    |_| Message::RefreshTools,
+                );
+            }
+            Message::SubmitColabLogin if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let code = match &self.modal {
+                    Some(Modal::ColabLogin { code, .. }) => code.trim().to_string(),
+                    _ => return Task::none(),
+                };
+                if code.is_empty() {
+                    self.error("Hãy dán mã xác thực từ Google.".into());
+                    return Task::none();
+                }
+                self.tools_busy = Some("Đang xác thực tài khoản Google Colab…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.finish_colab_login(&code)),
+                    Message::ColabLoginFinished,
+                );
+            }
+            Message::SubmitColabLogin => {}
+            Message::ColabLoginFinished(reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok(status) => {
+                        self.modal = None;
+                        self.tools = Some(status);
+                        self.success("Đăng nhập Google Colab thành công.");
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::CancelColabLogin => {
+                self.modal = None;
+                self.notice = None;
+                self.tools_busy = None;
+                if let Some(service) = self.service.clone() {
+                    return background(
+                        move || {
+                            service.cancel_colab_login();
+                            Ok(())
+                        },
+                        |_| Message::RefreshTools,
+                    );
+                }
+            }
+            Message::LogoutColab if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang đăng xuất Google Colab…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.logout_colab()),
+                    |reply| Message::ColabActionDone("Đã đăng xuất Google Colab.".into(), reply),
+                );
+            }
+            Message::LogoutColab => {}
+            Message::StopColabSession(name) if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let msg = self.tr_args("Đã yêu cầu dừng phiên “{0}”.", &[&name]);
+                self.tools_busy = Some("Đang dừng phiên Colab…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.stop_colab_session(&name)),
+                    move |reply| Message::ColabActionDone(msg.clone(), reply),
+                );
+            }
+            Message::StopColabSession(_) => {}
+            Message::ColabActionDone(msg, reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok(status) => {
+                        self.tools = Some(status);
+                        self.success(&msg);
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::HfTokenInput(value) => self.hf_token_input = value,
+            Message::SaveHfToken if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let token = self.hf_token_input.trim().to_string();
+                if token.is_empty() {
+                    self.error("Hãy nhập Hugging Face token.".into());
+                    return Task::none();
+                }
+                self.tools_busy = Some("Đang lưu và kiểm tra Hugging Face token…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.save_and_verify_hf_token(&token)),
+                    Message::HfTokenVerified,
+                );
+            }
+            Message::SaveHfToken => {}
+            Message::VerifyHfToken if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang kiểm tra Hugging Face token…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.verify_saved_hf_token()),
+                    Message::HfTokenVerified,
+                );
+            }
+            Message::VerifyHfToken => {}
+            Message::ClearHfToken if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang xóa Hugging Face token…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.clear_hf_token()),
+                    |reply| Message::ColabActionDone("Đã xóa Hugging Face token.".into(), reply),
+                );
+            }
+            Message::ClearHfToken => {}
+            Message::HfTokenVerified(reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok((username, status)) => {
+                        self.hf_token_input.clear();
+                        self.tools = Some(status);
+                        self.success(
+                            &self.tr_args("Đã xác thực tài khoản Hugging Face @{0}.", &[&username]),
+                        );
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::InstallYtDlp if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang cài đặt / cập nhật yt-dlp…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.install_yt_dlp()),
+                    Message::YtDlpInstalled,
+                );
+            }
+            Message::InstallYtDlp => {}
+            Message::YtDlpInstalled(reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok((version, status, health)) => {
+                        self.tools = Some(status);
+                        self.health = Some(health);
+                        self.success(
+                            &self.tr_args("Đã cài đặt / cập nhật yt-dlp ({0}).", &[&version]),
+                        );
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::InstallFfmpeg if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang tải và cài đặt FFmpeg / FFprobe…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.install_ffmpeg()),
+                    Message::FfmpegInstalled,
+                );
+            }
+            Message::InstallFfmpeg => {}
+            Message::FfmpegInstalled(reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok((version, status, health)) => {
+                        self.tools = Some(status);
+                        self.health = Some(health);
+                        self.success(
+                            &self.tr_args("Đã cài đặt / cập nhật FFmpeg ({0}).", &[&version]),
+                        );
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::OpenOnboarding if !self.busy => {
+                self.notice = None;
+                self.modal = Some(Modal::Onboarding);
+                if self.tools.is_none() && self.tools_busy.is_none() {
+                    if let Some(service) = self.service.clone() {
+                        return background(
+                            move || Ok(service.tools_status()),
+                            |reply| Message::ToolsLoaded(reply.unwrap_or_default()),
+                        );
+                    }
+                }
+            }
+            Message::OpenOnboarding => {}
+            Message::DismissOnboarding(remember) => {
+                self.modal = None;
+                self.notice = None;
+                if remember && !self.prefs.onboarding_dismissed {
+                    self.save_prefs(Prefs {
+                        onboarding_dismissed: true,
+                        ..self.prefs.clone()
+                    });
+                }
+            }
+            Message::OnboardingGoSettings => {
+                self.modal = None;
+                return self.update(Message::Go(Page::Settings));
+            }
+            Message::DriveEnabled(enabled) => {
+                self.save_prefs(Prefs {
+                    drive_enabled: enabled,
+                    ..self.prefs.clone()
+                });
+            }
+            Message::DriveFolderInput(value) => self.drive_folder_input = value,
+            Message::SaveDriveFolder => {
+                match localizer_core::tools::validate_drive_folder(&self.drive_folder_input) {
+                    Ok(folder) => {
+                        self.drive_folder_input = folder.clone();
+                        self.save_prefs(Prefs {
+                            drive_folder: folder,
+                            ..self.prefs.clone()
+                        });
+                        self.success("Đã lưu thư mục Google Drive.");
+                        if let Some(service) = self.service.clone() {
+                            return background(
+                                move || Ok(service.tools_status()),
+                                |reply| Message::ToolsLoaded(reply.unwrap_or_default()),
+                            );
+                        }
+                    }
+                    Err(err) => self.error(err.to_string()),
+                }
+            }
+            Message::InstallRclone if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang cài đặt / cập nhật rclone…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.install_rclone()),
+                    Message::RcloneInstalled,
+                );
+            }
+            Message::InstallRclone => {}
+            Message::RcloneInstalled(reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok((version, status)) => {
+                        self.tools = Some(status);
+                        self.success(
+                            &self.tr_args("Đã cài đặt / cập nhật rclone ({0}).", &[&version]),
+                        );
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::ConnectGoogleDrive if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang mở trình duyệt để kết nối Google Drive…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.connect_google_drive()),
+                    |reply| {
+                        Message::DriveConnectionChanged("Đã kết nối Google Drive.".into(), reply)
+                    },
+                );
+            }
+            Message::ConnectGoogleDrive => {}
+            Message::DisconnectGoogleDrive if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy = Some("Đang ngắt kết nối Google Drive…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.disconnect_google_drive()),
+                    |reply| {
+                        Message::DriveConnectionChanged(
+                            "Đã ngắt kết nối Google Drive.".into(),
+                            reply,
+                        )
+                    },
+                );
+            }
+            Message::DisconnectGoogleDrive => {}
+            Message::DriveConnectionChanged(msg, reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok((prefs, status)) => {
+                        self.drive_folder_input = prefs.drive_folder.clone();
+                        self.prefs = prefs;
+                        self.tools = Some(status);
+                        self.success(&msg);
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::WarmDriveCache if !self.busy && self.tools_busy.is_none() => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.tools_busy =
+                    Some("Đang nạp cache model & wheels lên Google Drive (Colab CPU)…".into());
+                self.notice = None;
+                return background(
+                    move || result(service.warm_drive_cache()),
+                    Message::DriveCacheWarmed,
+                );
+            }
+            Message::WarmDriveCache => {}
+            Message::DriveCacheWarmed(reply) => {
+                self.tools_busy = None;
+                match reply {
+                    Ok(status) => {
+                        self.tools = Some(status);
+                        self.success("Đã nạp sẵn cache model & wheels lên Google Drive.");
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
         }
         Task::none()
     }
@@ -2273,7 +2791,7 @@ mod tests {
     #[test]
     fn start_runs_in_background_without_locking_ui_navigation() {
         let dir = std::env::temp_dir().join(format!(
-            "framewise-state-test-{}",
+            "speeto-state-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2338,6 +2856,10 @@ mod tests {
             term_source: String::new(),
             term_target: String::new(),
             editing_term: None,
+            tools: None,
+            tools_busy: None,
+            hf_token_input: String::new(),
+            drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
         };
 
         let _ = app.update(Message::Start);
@@ -2385,7 +2907,7 @@ mod tests {
         settings.glossary = "gradient descent → hạ gradient\nEpoch → kỷ nguyên".into();
         let mut draft = Draft::new(settings);
         draft.set(DraftField::Consent(true));
-        let mut batch = BatchDraft::new(vec!["job-1".into()], Prefs::default());
+        let mut batch = BatchDraft::new(vec!["job-1".into()], &Prefs::default());
         batch.glossary = text_editor::Content::with_text("Epoch → vòng lặp cũ\nloss → hàm mất mát");
         batch.consent = true;
 
@@ -2446,6 +2968,10 @@ mod tests {
             term_source: String::new(),
             term_target: String::new(),
             editing_term: None,
+            tools: None,
+            tools_busy: None,
+            hf_token_input: String::new(),
+            drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
         };
 
         let _ = app.update(Message::ApplyGlossaryToDraft("gls-1".into()));
@@ -2485,5 +3011,186 @@ mod tests {
         } else {
             panic!("expected batch modal");
         }
+    }
+
+    #[test]
+    fn settings_updates_gpu_llm_prefs_and_handles_colab_login_modal() {
+        let mut app = App {
+            service: None,
+            prefs: Prefs::default(),
+            jobs: Vec::new(),
+            health: None,
+            loading: false,
+            notice: None,
+            page: Page::Settings,
+            selected: None,
+            search: String::new(),
+            review_search: String::new(),
+            draft: None,
+            layer: Layer::Translation,
+            segment: None,
+            resolved: false,
+            modal: None,
+            player: None,
+            position: 0,
+            captions: false,
+            pad_pct: 15,
+            font_size: 20,
+            max_line: 42,
+            fullscreen: false,
+            size: Size::new(1440.0, 960.0),
+            id: None,
+            busy: false,
+            pending_job: None,
+            pulse: 0,
+            step_started_at: None,
+            loading_player: false,
+            polling: false,
+            nav_open: false,
+            yt_queue: VecDeque::new(),
+            yt_active: None,
+            yt_imported: 0,
+            glossaries: Vec::new(),
+            selected_glossary: None,
+            term_source: String::new(),
+            term_target: String::new(),
+            editing_term: None,
+            tools: None,
+            tools_busy: None,
+            hf_token_input: String::new(),
+            drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
+        };
+
+        let _ = app.update(Message::DefaultColabGpu(ColabGpuOrder::T4ThenL4));
+        assert_eq!(app.prefs.colab_gpu, ColabGpuOrder::T4ThenL4);
+
+        let _ = app.update(Message::DefaultLlmModel(LlmModelPreset::Gemma4E4b));
+        assert_eq!(app.prefs.llm_model, LlmModelPreset::Gemma4E4b);
+
+        let _ = app.update(Message::ColabLoginStarted(Ok(ColabLoginStart::NeedCode {
+            url: "https://accounts.google.com/o/oauth2/auth?x=1".into(),
+        })));
+        assert!(matches!(app.modal, Some(Modal::ColabLogin { .. })));
+
+        let _ = app.update(Message::ColabLoginCode("4/abc123".into()));
+        if let Some(Modal::ColabLogin { code, .. }) = &app.modal {
+            assert_eq!(code, "4/abc123");
+        } else {
+            panic!("expected ColabLogin modal");
+        }
+
+        let _ = app.update(Message::CancelColabLogin);
+        assert!(app.modal.is_none());
+
+        let _ = app.update(Message::DriveFolderInput("  /SpeetoCache/  ".into()));
+        let _ = app.update(Message::SaveDriveFolder);
+        assert_eq!(app.prefs.drive_folder, "SpeetoCache");
+        assert_eq!(app.drive_folder_input, "SpeetoCache");
+
+        let mut updated_prefs = app.prefs.clone();
+        updated_prefs.drive_enabled = true;
+        let _ = app.update(Message::DriveConnectionChanged(
+            "Đã kết nối Google Drive.".into(),
+            Ok((updated_prefs, ToolsStatus::default())),
+        ));
+        assert!(app.prefs.drive_enabled);
+        let _ = app.update(Message::DriveEnabled(false));
+        assert!(!app.prefs.drive_enabled);
+    }
+
+    #[test]
+    fn onboarding_auto_opens_when_tools_missing_and_respects_dismissal() {
+        let mut app = App {
+            service: None,
+            prefs: Prefs::default(),
+            jobs: Vec::new(),
+            health: None,
+            loading: false,
+            notice: None,
+            page: Page::Projects,
+            selected: None,
+            search: String::new(),
+            review_search: String::new(),
+            draft: None,
+            layer: Layer::Translation,
+            segment: None,
+            resolved: false,
+            modal: None,
+            player: None,
+            position: 0,
+            captions: false,
+            pad_pct: 15,
+            font_size: 20,
+            max_line: 42,
+            fullscreen: false,
+            size: Size::new(1440.0, 960.0),
+            id: None,
+            busy: false,
+            pending_job: None,
+            pulse: 0,
+            step_started_at: None,
+            loading_player: false,
+            polling: false,
+            nav_open: false,
+            yt_queue: VecDeque::new(),
+            yt_active: None,
+            yt_imported: 0,
+            glossaries: Vec::new(),
+            selected_glossary: None,
+            term_source: String::new(),
+            term_target: String::new(),
+            editing_term: None,
+            tools: None,
+            tools_busy: None,
+            hf_token_input: String::new(),
+            drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
+        };
+
+        let missing_health = Health {
+            ffmpeg: false,
+            ffprobe: false,
+            provider: "mock".into(),
+            mode: "desktop".into(),
+            colab_cli: false,
+            live_provider: false,
+            yt_dlp: false,
+        };
+        let ready_health = Health {
+            ffmpeg: true,
+            ffprobe: true,
+            provider: "mock".into(),
+            mode: "desktop".into(),
+            colab_cli: true,
+            live_provider: false,
+            yt_dlp: true,
+        };
+
+        // Missing tools on fresh install auto-opens Onboarding.
+        let _ = app.update(Message::Boot(Ok((
+            Vec::new(),
+            Vec::new(),
+            missing_health.clone(),
+        ))));
+        assert!(matches!(app.modal, Some(Modal::Onboarding)));
+
+        // Dismiss with remember persists flag and prevents reopening.
+        let _ = app.update(Message::DismissOnboarding(true));
+        assert!(app.modal.is_none());
+        assert!(app.prefs.onboarding_dismissed);
+
+        let _ = app.update(Message::Boot(Ok((Vec::new(), Vec::new(), missing_health))));
+        assert!(app.modal.is_none());
+
+        // Ready health does not auto-open even when not dismissed.
+        app.prefs.onboarding_dismissed = false;
+        let _ = app.update(Message::Boot(Ok((Vec::new(), Vec::new(), ready_health))));
+        assert!(app.modal.is_none());
+
+        // Manual reopen and jump to Settings work cleanly.
+        let _ = app.update(Message::OpenOnboarding);
+        assert!(matches!(app.modal, Some(Modal::Onboarding)));
+        let _ = app.update(Message::OnboardingGoSettings);
+        assert!(app.modal.is_none());
+        assert_eq!(app.page, Page::Settings);
     }
 }

@@ -252,7 +252,7 @@ mod tests {
     #[ignore = "requires GStreamer runtime, media plugins and FFmpeg"]
     fn other_containers_and_spaced_paths_decode() {
         let dir = std::env::temp_dir().join(format!(
-            "framewise-playback-{}",
+            "speeto-playback-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

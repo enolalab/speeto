@@ -734,7 +734,7 @@ pub fn preview(job: &Job, format: ExportFormat, max_line: usize) -> Result<Expor
     let stem = stem.trim_matches('-');
     let stem = if stem.is_empty() { "bai-giang" } else { stem };
     Ok(ExportPreview {
-        filename: format!("framewise-{stem}.{suffix}"),
+        filename: format!("speeto-{stem}.{suffix}"),
         content,
         warnings,
     })
@@ -808,7 +808,20 @@ pub fn render_burned_video(
     font_size: u32,
     dub: Option<&Path>,
 ) -> Result<()> {
-    let ffmpeg = crate::media::executable("ffmpeg").ok_or(Error::Unavailable(
+    render_burned_video_in(None, source, srt, output, pad_fraction, font_size, dub)
+}
+
+/// Same as [`render_burned_video`], checking `<root>/bin/ffmpeg` before system paths.
+pub fn render_burned_video_in(
+    root: Option<&Path>,
+    source: &Path,
+    srt: &str,
+    output: &Path,
+    pad_fraction: f64,
+    font_size: u32,
+    dub: Option<&Path>,
+) -> Result<()> {
+    let ffmpeg = crate::media::executable_in("ffmpeg", root).ok_or(Error::Unavailable(
         "Cần cài FFmpeg để xuất video ghép phụ đề.",
     ))?;
     let mut subtitles = tempfile::Builder::new().suffix(".srt").tempfile()?;

@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::RwLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,42 +20,108 @@ pub trait MediaProcessor: Send + Sync {
     fn available(&self) -> (bool, bool);
     fn probe(&self, path: &Path) -> Result<ProbedMedia>;
     fn extract_audio(&self, source: &Path, output: &Path) -> Result<()>;
+    fn reload(&self, _root: Option<&Path>) {}
 }
 
 pub struct Ffmpeg {
-    ffmpeg: Option<PathBuf>,
-    ffprobe: Option<PathBuf>,
+    bins: RwLock<(Option<PathBuf>, Option<PathBuf>)>,
+}
+
+impl Ffmpeg {
+    pub fn new(root: Option<&Path>) -> Self {
+        Self {
+            bins: RwLock::new((
+                executable_in("ffmpeg", root),
+                executable_in("ffprobe", root),
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        self.bins.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 impl Default for Ffmpeg {
     fn default() -> Self {
-        Self {
-            ffmpeg: executable("ffmpeg"),
-            ffprobe: executable("ffprobe"),
-        }
+        Self::new(None)
     }
 }
 
-pub(crate) fn executable(name: &str) -> Option<PathBuf> {
-    let override_key = format!("FRAMEWISE_{}", name.to_ascii_uppercase());
-    let custom = std::env::var_os(override_key).map(PathBuf::from);
+fn is_valid_executable_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_file()
+        && (!cfg!(windows)
+            || path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+}
+
+pub fn executable_in(name: &str, root: Option<&Path>) -> Option<PathBuf> {
+    let file_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    let override_key = format!("SPEETO_{}", name.to_ascii_uppercase());
+    if let Some(custom) = std::env::var_os(override_key).map(PathBuf::from) {
+        if is_valid_executable_path(&custom) {
+            return Some(custom);
+        }
+    }
+    if let Some(root) = root {
+        let base = if root.is_absolute() {
+            root.to_path_buf()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(root)
+        } else {
+            root.to_path_buf()
+        };
+        let candidate = base.join("bin").join(&file_name);
+        if is_valid_executable_path(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if home.is_absolute() {
+            let candidate = home.join(".local/bin").join(&file_name);
+            if is_valid_executable_path(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
-    let system = std::env::var_os("ProgramFiles").map(|dir| {
-        PathBuf::from(dir)
-            .join("FFmpeg")
-            .join("bin")
-            .join(format!("{name}.exe"))
-    });
+    let system: Vec<PathBuf> = std::env::var_os("ProgramFiles")
+        .map(|dir| {
+            PathBuf::from(dir)
+                .join("FFmpeg")
+                .join("bin")
+                .join(&file_name)
+        })
+        .into_iter()
+        .collect();
     #[cfg(not(target_os = "windows"))]
-    let system = Some(PathBuf::from("/usr/bin").join(name));
-    custom.into_iter().chain(system).find(|path| {
-        path.is_absolute()
-            && path.is_file()
-            && (!cfg!(windows)
-                || path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
-    })
+    let system = vec![
+        PathBuf::from("/usr/bin").join(&file_name),
+        PathBuf::from("/usr/local/bin").join(&file_name),
+        PathBuf::from("/opt/homebrew/bin").join(&file_name),
+    ];
+    if let Some(path) = system.into_iter().find(|p| is_valid_executable_path(p)) {
+        return Some(path);
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(&file_name);
+            if is_valid_executable_path(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn drain(mut pipe: impl Read) -> io::Result<(Vec<u8>, bool)> {
@@ -186,12 +253,22 @@ pub fn validate_media_path(path: &Path) -> Result<PathBuf> {
 }
 
 impl MediaProcessor for Ffmpeg {
+    fn reload(&self, root: Option<&Path>) {
+        let mut bins = self.bins.write().unwrap_or_else(|e| e.into_inner());
+        *bins = (
+            executable_in("ffmpeg", root),
+            executable_in("ffprobe", root),
+        );
+    }
+
     fn available(&self) -> (bool, bool) {
-        (self.ffmpeg.is_some(), self.ffprobe.is_some())
+        let bins = self.bins.read().unwrap_or_else(|e| e.into_inner());
+        (bins.0.is_some(), bins.1.is_some())
     }
 
     fn probe(&self, path: &Path) -> Result<ProbedMedia> {
-        let exe = self.ffprobe.as_ref().ok_or(Error::Unavailable(
+        let (ffmpeg, ffprobe) = self.bins.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let exe = ffprobe.as_ref().ok_or(Error::Unavailable(
             "Cần cài FFprobe để đọc thông tin video.",
         ))?;
         let mut command = Command::new(exe);
@@ -247,7 +324,7 @@ impl MediaProcessor for Ffmpeg {
             audio_tracks,
         };
         let mut tracks = Vec::new();
-        if let Some(exe) = &self.ffmpeg {
+        if let Some(exe) = &ffmpeg {
             for subtitle in stream
                 .iter()
                 .filter(|track| {
@@ -289,8 +366,13 @@ impl MediaProcessor for Ffmpeg {
     }
 
     fn extract_audio(&self, source: &Path, output: &Path) -> Result<()> {
-        let exe = self
-            .ffmpeg
+        let ffmpeg = self
+            .bins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone();
+        let exe = ffmpeg
             .as_ref()
             .ok_or(Error::Unavailable("Cần cài FFmpeg để trích xuất âm thanh."))?;
         let mut command = Command::new(exe);
@@ -443,4 +525,44 @@ pub fn subtitle_track(
         },
         cues,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_in_prefers_root_bin_and_ffmpeg_reloads_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let ff_name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let fp_name = if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        };
+        let ff_path = bin_dir.join(ff_name);
+        let fp_path = bin_dir.join(fp_name);
+        fs::write(&ff_path, b"fake").unwrap();
+        fs::write(&fp_path, b"fake").unwrap();
+
+        let processor = Ffmpeg::default();
+        assert_eq!(
+            executable_in("ffmpeg", Some(dir.path())),
+            Some(ff_path.clone())
+        );
+        assert_eq!(
+            executable_in("ffprobe", Some(dir.path())),
+            Some(fp_path.clone())
+        );
+
+        processor.reload(Some(dir.path()));
+        assert_eq!(processor.available(), (true, true));
+        assert_eq!(processor.paths(), (Some(ff_path), Some(fp_path)));
+    }
 }

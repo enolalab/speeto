@@ -113,5 +113,28 @@ mod tests {
             text(Language::Cn, "Đã áp dụng bộ từ điển “{0}” ({1} thuật ngữ)."),
             "已应用术语表“{0}”（{1} 条术语）。"
         );
+        assert_eq!(text(Language::En, "Cài đặt Colab CLI"), "Install Colab CLI");
+        assert_eq!(
+            text(Language::En, "Đăng nhập Google"),
+            "Sign in with Google"
+        );
+        assert_eq!(
+            text(Language::En, "Thứ tự ưu tiên GPU"),
+            "GPU priority order"
+        );
+        assert_eq!(text(Language::En, "Lưu & kiểm tra"), "Save & verify");
+        assert_eq!(text(Language::En, "Cài đặt yt-dlp"), "Install yt-dlp");
+        assert_eq!(
+            text(Language::En, "Kết nối Google Drive"),
+            "Connect Google Drive"
+        );
+        assert_eq!(
+            text(Language::En, "Nạp sẵn cache model lên Drive"),
+            "Warm model cache on Drive"
+        );
+        assert_eq!(
+            text(Language::En, "Đã kết nối Google Drive."),
+            "Google Drive connected."
+        );
     }
 }

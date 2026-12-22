@@ -199,7 +199,95 @@ impl SourceLanguage {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColabGpuOrder {
+    #[default]
+    L4ThenT4,
+    T4ThenL4,
+    T4Only,
+    L4Only,
+    A100ThenL4ThenT4,
+}
+
+impl ColabGpuOrder {
+    pub const ALL: [Self; 5] = [
+        Self::L4ThenT4,
+        Self::T4ThenL4,
+        Self::T4Only,
+        Self::L4Only,
+        Self::A100ThenL4ThenT4,
+    ];
+
+    pub fn candidates(self) -> Vec<String> {
+        match self {
+            Self::L4ThenT4 => vec!["L4".into(), "T4".into()],
+            Self::T4ThenL4 => vec!["T4".into(), "L4".into()],
+            Self::T4Only => vec!["T4".into()],
+            Self::L4Only => vec!["L4".into()],
+            Self::A100ThenL4ThenT4 => vec!["A100".into(), "L4".into(), "T4".into()],
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::L4ThenT4 => "L4 → T4",
+            Self::T4ThenL4 => "T4 → L4",
+            Self::T4Only => "T4",
+            Self::L4Only => "L4",
+            Self::A100ThenL4ThenT4 => "A100 → L4 → T4",
+        }
+    }
+}
+
+impl fmt::Display for ColabGpuOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum LlmModelPreset {
+    #[default]
+    Gemma4_12B,
+    Gemma4E4b,
+    Qwen25_7B,
+}
+
+impl LlmModelPreset {
+    pub const ALL: [Self; 3] = [Self::Gemma4_12B, Self::Gemma4E4b, Self::Qwen25_7B];
+
+    pub const fn repo_id(self) -> &'static str {
+        match self {
+            Self::Gemma4_12B => "google/gemma-4-12B-it",
+            Self::Gemma4E4b => "google/gemma-4-E4B-it",
+            Self::Qwen25_7B => "Qwen/Qwen2.5-7B-Instruct",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Gemma4_12B => "Gemma 4 12B · google/gemma-4-12B-it",
+            Self::Gemma4E4b => "Gemma 4 E4B · google/gemma-4-E4B-it",
+            Self::Qwen25_7B => "Qwen 2.5 7B · Qwen/Qwen2.5-7B-Instruct",
+        }
+    }
+}
+
+impl fmt::Display for LlmModelPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+pub const DEFAULT_DRIVE_FOLDER: &str = "Speeto";
+
+fn default_drive_folder() -> String {
+    DEFAULT_DRIVE_FOLDER.to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Prefs {
     #[serde(default)]
@@ -208,6 +296,16 @@ pub struct Prefs {
     pub default_source_lang: SourceLanguage,
     #[serde(default)]
     pub default_target_lang: Language,
+    #[serde(default)]
+    pub colab_gpu: ColabGpuOrder,
+    #[serde(default)]
+    pub llm_model: LlmModelPreset,
+    #[serde(default)]
+    pub drive_enabled: bool,
+    #[serde(default = "default_drive_folder")]
+    pub drive_folder: String,
+    #[serde(default)]
+    pub onboarding_dismissed: bool,
 }
 
 impl Default for Prefs {
@@ -216,8 +314,104 @@ impl Default for Prefs {
             ui_lang: Language::Vi,
             default_source_lang: SourceLanguage::Auto,
             default_target_lang: Language::Vi,
+            colab_gpu: ColabGpuOrder::L4ThenT4,
+            llm_model: LlmModelPreset::Gemma4_12B,
+            drive_enabled: false,
+            drive_folder: DEFAULT_DRIVE_FOLDER.to_string(),
+            onboarding_dismissed: false,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveStatus {
+    pub rclone_installed: bool,
+    pub rclone_version: Option<String>,
+    pub rclone_binary: Option<String>,
+    pub connected: bool,
+    pub config_path: Option<String>,
+    pub folder: String,
+    pub total_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub cached_models: Vec<String>,
+    pub has_wheels: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ColabReload {
+    pub root: Option<std::path::PathBuf>,
+    pub gpu_candidates: Option<Vec<String>>,
+    pub llm_model: Option<String>,
+    pub hf_token: Option<String>,
+    pub drive_enabled: Option<bool>,
+    pub drive_folder: Option<String>,
+    pub rclone_config: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ColabSessionInfo {
+    pub name: String,
+    pub endpoint: String,
+    pub hardware: String,
+    pub shape: String,
+    pub variant: String,
+    pub orphaned: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ColabStatus {
+    pub installed: bool,
+    pub binary: Option<String>,
+    pub version: Option<String>,
+    pub update_available: Option<String>,
+    pub authenticated: bool,
+    pub email: Option<String>,
+    pub auth_provider: Option<String>,
+    pub balance_cu: Option<String>,
+    pub usage_rate: Option<String>,
+    pub active_assignments: Option<usize>,
+    pub sessions: Vec<ColabSessionInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HfTokenStatus {
+    pub configured: bool,
+    pub source: Option<String>,
+    pub masked: Option<String>,
+    pub username: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolsStatus {
+    pub colab: ColabStatus,
+    pub hf: HfTokenStatus,
+    pub drive: DriveStatus,
+    pub yt_dlp_installed: bool,
+    pub yt_dlp_version: Option<String>,
+    pub yt_dlp_binary: Option<String>,
+    #[serde(default)]
+    pub ffmpeg_installed: bool,
+    #[serde(default)]
+    pub ffprobe_installed: bool,
+    #[serde(default)]
+    pub ffmpeg_version: Option<String>,
+    #[serde(default)]
+    pub ffmpeg_binary: Option<String>,
+    pub uv_available: bool,
+    pub python_available: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum ColabLoginStart {
+    AlreadySignedIn(Box<ColabStatus>),
+    NeedCode { url: String },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

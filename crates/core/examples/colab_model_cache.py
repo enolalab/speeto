@@ -15,8 +15,8 @@ MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 USE_HF_TOKEN = False  # Model cần quyền truy cập: thêm HF_TOKEN vào Colab Secrets.
 
 DRIVE_MOUNT = Path("/content/drive")
-TEST_ROOT = DRIVE_MOUNT / "MyDrive" / "Framewise-cache-test"
-RUNTIME_MARKERS = Path("/content/framewise-cache-test")
+TEST_ROOT = DRIVE_MOUNT / "MyDrive" / "Speeto-cache-test"
+RUNTIME_MARKERS = Path("/content/speeto-cache-test")
 MODEL_SUFFIXES = {".json", ".safetensors", ".model", ".txt", ".tiktoken", ".jinja"}
 
 

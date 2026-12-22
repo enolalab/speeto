@@ -1,4 +1,4 @@
-name: Verify Framewise
+name: Verify Speeto
 
 on:
   push:
@@ -43,7 +43,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo build --locked -p framewise
+      - run: cargo build --locked -p speeto
       - name: Test local FFmpeg and GStreamer media
         if: runner.os == 'Linux'
         run: cargo test --locked --workspace -- --ignored
