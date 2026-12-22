@@ -79,35 +79,40 @@ pub fn resolve_hf_token_with_source() -> Option<(String, String)> {
     if let Some(token) = env_non_empty("HF_TOKEN") {
         return Some((token, "HF_TOKEN".into()));
     }
-    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(token) = crate::secrets::get_secret(crate::secrets::HF_TOKEN_KEY) {
+        let trimmed = token.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some((trimmed, crate::secrets::os_store_label().into()));
+        }
+    }
+    let mut legacy_candidates: Vec<PathBuf> = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        candidates.push((
-            PathBuf::from(xdg).join("speeto").join("hf_token"),
-            "~/.config/speeto/hf_token",
-        ));
+        legacy_candidates.push(PathBuf::from(xdg).join("speeto").join("hf_token"));
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        candidates.push((
-            home.join(".config/speeto/hf_token"),
-            "~/.config/speeto/hf_token",
-        ));
-        candidates.push((
-            home.join(".cache/huggingface/token"),
-            "~/.cache/huggingface/token",
-        ));
+        legacy_candidates.push(PathBuf::from(home).join(".config/speeto/hf_token"));
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        candidates.push((
-            PathBuf::from(appdata).join("speeto").join("hf_token"),
-            "%APPDATA%/speeto/hf_token",
-        ));
+        legacy_candidates.push(PathBuf::from(appdata).join("speeto").join("hf_token"));
     }
-    for (path, label) in candidates {
-        if let Ok(raw) = fs::read_to_string(path) {
+    for path in legacy_candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                return Some((trimmed.to_string(), label.into()));
+                if crate::secrets::set_secret(crate::secrets::HF_TOKEN_KEY, trimmed).is_ok() {
+                    let _ = fs::remove_file(&path);
+                    return Some((trimmed.to_string(), crate::secrets::os_store_label().into()));
+                }
+                return Some((trimmed.to_string(), "~/.config/speeto/hf_token".into()));
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let hf_cli = PathBuf::from(home).join(".cache/huggingface/token");
+        if let Ok(raw) = fs::read_to_string(hf_cli) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some((trimmed.to_string(), "~/.cache/huggingface/token".into()));
             }
         }
     }
@@ -449,12 +454,28 @@ impl InferenceProvider for ColabCli {
                 let mut has_wheels = probe_out.contains("has_wheels=1");
                 let mut effective_wheels_dir = wheels_dir;
 
-                let use_rclone = self.config.drive_enabled
-                    && self
+                let rclone_temp = if self.config.drive_enabled {
+                    if self
                         .config
                         .rclone_config
                         .as_ref()
-                        .is_some_and(|path| path.is_file());
+                        .is_some_and(|path| path.is_file())
+                    {
+                        None
+                    } else {
+                        crate::secrets::get_secret(crate::secrets::RCLONE_CONF_KEY)
+                            .and_then(|conf| crate::secrets::temp_secret_file(&conf).ok())
+                    }
+                } else {
+                    None
+                };
+                let rclone_conf_path = self
+                    .config
+                    .rclone_config
+                    .as_deref()
+                    .filter(|path| path.is_file())
+                    .or_else(|| rclone_temp.as_ref().map(|tmp| tmp.path()));
+                let use_rclone = self.config.drive_enabled && rclone_conf_path.is_some();
 
                 self.upload_file(
                     &session,
@@ -463,7 +484,7 @@ impl InferenceProvider for ColabCli {
                 )?;
 
                 if use_rclone {
-                    if let Some(conf_path) = &self.config.rclone_config {
+                    if let Some(conf_path) = rclone_conf_path {
                         self.upload_file(
                             &session,
                             conf_path,
@@ -484,7 +505,8 @@ impl InferenceProvider for ColabCli {
                                     "    os.chmod(conf, 0o600)\n",
                                     "rclone_bin = shutil.which('rclone') or '/usr/local/bin/rclone'\n",
                                     "if not os.path.isfile(rclone_bin):\n",
-                                    "    data = urllib.request.urlopen('https://downloads.rclone.org/rclone-current-linux-amd64.zip', timeout=60).read()\n",
+                                    "    req = urllib.request.Request('https://downloads.rclone.org/rclone-current-linux-amd64.zip', headers={{'User-Agent': 'curl/8.0'}})\n",
+                                    "    data = urllib.request.urlopen(req, timeout=60).read()\n",
                                     "    with zipfile.ZipFile(io.BytesIO(data)) as zf:\n",
                                     "        member = next((n for n in zf.namelist() if n.endswith('/rclone')), None)\n",
                                     "        if member:\n",

@@ -526,6 +526,32 @@ def build_sentence_cues_from_words(words, duration_ms: int):
     return normalize_cues(final, duration_ms)
 
 
+def _preload_nvidia_cuda_libs():
+    """Preload pip-installed NVIDIA CUDA 12 shared libraries (e.g. libcublas.so.12) for CTranslate2."""
+    import ctypes
+    import glob
+    import site
+
+    lib_dirs = []
+    for root in [*site.getsitepackages(), site.getusersitepackages()]:
+        lib_dirs.extend(glob.glob(os.path.join(root, "nvidia", "*", "lib")))
+    existing = [d for d in lib_dirs if os.path.isdir(d)]
+    if existing:
+        cur = os.environ.get("LD_LIBRARY_PATH", "")
+        parts = [p for p in cur.split(":") if p]
+        for d in existing:
+            if d not in parts:
+                parts.insert(0, d)
+        os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
+    for d in existing:
+        for pattern in ("libcublasLt.so.12*", "libcublas.so.12*", "libcudnn*.so.*"):
+            for path in sorted(glob.glob(os.path.join(d, pattern))):
+                try:
+                    ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+
+
 def run_asr(config):
     duration_ms = int(config.get("durationMs", 0))
     src_iso = config.get("sourceIso") or source_language(config)[1]
@@ -546,6 +572,7 @@ def run_asr(config):
     # 0. Prefer faster-whisper (CTranslate2 + Silero VAD + exact word timestamps) so every cue
     #    starts at the exact speech onset and displays 1 (or at most 2 short) sentences per screen.
     try:
+        _preload_nvidia_cuda_libs()
         from faster_whisper import WhisperModel
 
         fw_model = model_name
@@ -1097,6 +1124,14 @@ def run_translate(config):
             "4. Output ONLY the cleaned subtitle text with no labels, notes, or extra quotes."
         )
     else:
+        vi_rule = (
+            "6. For Vietnamese technical lectures, keep phrasing natural and terminology consistent across cues. "
+            "Prefer established terms (e.g. 'AI agent', 'agentic AI', 'prompt', 'token', 'API', 'LLM') "
+            "instead of awkward literal translations like 'AI đại lý' or 'hệ thống AI mang tính đại lý'.\n"
+            if tgt_code == "vi"
+            else ""
+        )
+        out_rule_num = "7" if vi_rule else "6"
         system_prompt = (
             f"You are a professional translator localizing science/tech lecture subtitles from {src_name} into {tgt_name}.\n"
             "Strict rules:\n"
@@ -1106,7 +1141,8 @@ def run_translate(config):
             "Star Wars, Siri, Rihanna, Coursera, Landing AI, DeepLearning.AI) — do not mistranslate brand names.\n"
             "4. Translate numbers, units, and quantifiers accurately.\n"
             "5. Follow the project glossary whenever a glossary term appears.\n"
-            f"6. Output ONLY the {tgt_name} translation with no labels, explanations, or extra quotes."
+            f"{vi_rule}"
+            f"{out_rule_num}. Output ONLY the {tgt_name} translation with no labels, explanations, or extra quotes."
         )
 
     prompts = []

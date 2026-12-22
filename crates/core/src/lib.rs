@@ -4,6 +4,7 @@ pub mod export;
 pub mod media;
 pub mod model;
 pub mod provider;
+pub mod secrets;
 pub mod tools;
 pub mod youtube;
 

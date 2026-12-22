@@ -739,11 +739,28 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn rclone_config_connected(path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return false;
-    };
+fn rclone_config_connected_text(raw: &str) -> bool {
     raw.contains(&format!("[{RCLONE_REMOTE_NAME}]")) && raw.contains("token =")
+}
+
+pub fn load_rclone_config() -> Option<(String, String)> {
+    if let Some(raw) = crate::secrets::get_secret(crate::secrets::RCLONE_CONF_KEY) {
+        if rclone_config_connected_text(&raw) {
+            return Some((raw, crate::secrets::os_store_label().into()));
+        }
+    }
+    if let Ok(path) = default_rclone_config_path() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if rclone_config_connected_text(&raw) {
+                if crate::secrets::set_secret(crate::secrets::RCLONE_CONF_KEY, &raw).is_ok() {
+                    let _ = fs::remove_file(&path);
+                    return Some((raw, crate::secrets::os_store_label().into()));
+                }
+                return Some((raw, path.display().to_string()));
+            }
+        }
+    }
+    None
 }
 
 pub fn inspect_drive(root: &Path, folder: &str) -> DriveStatus {
@@ -765,17 +782,18 @@ pub fn inspect_drive(root: &Path, folder: &str) -> DriveStatus {
         }
     }
 
-    let Ok(conf_path) = default_rclone_config_path() else {
+    let Some((conf_text, source_label)) = load_rclone_config() else {
         return status;
     };
-    if !rclone_config_connected(&conf_path) {
+    let Ok(conf_tmp) = crate::secrets::temp_secret_file(&conf_text) else {
         return status;
-    }
+    };
+    let conf_path = conf_tmp.path();
     status.connected = true;
-    status.config_path = Some(conf_path.display().to_string());
+    status.config_path = Some(source_label);
 
     let mut about_cmd = Command::new(&bin);
-    about_cmd.arg("--config").arg(&conf_path).args([
+    about_cmd.arg("--config").arg(conf_path).args([
         "about",
         &format!("{RCLONE_REMOTE_NAME}:"),
         "--json",
@@ -791,7 +809,7 @@ pub fn inspect_drive(root: &Path, folder: &str) -> DriveStatus {
     }
 
     let mut root_ls = Command::new(&bin);
-    root_ls.arg("--config").arg(&conf_path).args([
+    root_ls.arg("--config").arg(conf_path).args([
         "lsf",
         "--dirs-only",
         &format!("{RCLONE_REMOTE_NAME}:{folder}"),
@@ -804,7 +822,7 @@ pub fn inspect_drive(root: &Path, folder: &str) -> DriveStatus {
     }
 
     let mut models_ls = Command::new(&bin);
-    models_ls.arg("--config").arg(&conf_path).args([
+    models_ls.arg("--config").arg(conf_path).args([
         "lsf",
         "--dirs-only",
         &format!("{RCLONE_REMOTE_NAME}:{folder}/models"),
@@ -933,29 +951,15 @@ pub fn install_or_update_rclone(root: &Path) -> Result<String> {
     Ok(ver)
 }
 
-fn write_rclone_config(token_json: &str) -> Result<PathBuf> {
-    let path = default_rclone_config_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+fn write_rclone_config(token_json: &str) -> Result<String> {
+    let conf = format_rclone_config(token_json);
+    crate::secrets::set_secret(crate::secrets::RCLONE_CONF_KEY, &conf)?;
+    if let Ok(legacy) = default_rclone_config_path() {
+        if legacy.is_file() {
+            let _ = fs::remove_file(legacy);
         }
     }
-    let parent = path.parent().ok_or(Error::Unavailable(
-        "Đường dẫn cấu hình rclone không hợp lệ.",
-    ))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(format_rclone_config(token_json).as_bytes())?;
-    temp.as_file().sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?;
-    }
-    temp.persist(&path).map_err(|err| err.error)?;
-    Ok(path)
+    Ok(conf)
 }
 
 pub fn connect_google_drive(root: &Path, folder: &str) -> Result<DriveStatus> {
@@ -981,12 +985,13 @@ pub fn connect_google_drive(root: &Path, folder: &str) -> Result<DriveStatus> {
     }
     let token_json = extract_rclone_token_json(&combined)
         .ok_or_else(|| Error::Invalid("Không đọc được token OAuth từ rclone.".into()))?;
-    let conf_path = write_rclone_config(&token_json)?;
+    let conf = write_rclone_config(&token_json)?;
+    let conf_tmp = crate::secrets::temp_secret_file(&conf)?;
 
     for sub in ["models", "wheels", "jobs"] {
         let mut mk = Command::new(&bin);
         mk.arg("--config")
-            .arg(&conf_path)
+            .arg(conf_tmp.path())
             .args(["mkdir", &format!("{RCLONE_REMOTE_NAME}:{folder}/{sub}")]);
         let _ = run_command_timeout(&mut mk, Duration::from_secs(20), None);
     }
@@ -994,9 +999,11 @@ pub fn connect_google_drive(root: &Path, folder: &str) -> Result<DriveStatus> {
 }
 
 pub fn disconnect_google_drive(root: &Path, folder: &str) -> Result<DriveStatus> {
-    let conf_path = default_rclone_config_path()?;
-    if conf_path.is_file() {
-        fs::remove_file(conf_path)?;
+    let _ = crate::secrets::delete_secret(crate::secrets::RCLONE_CONF_KEY);
+    if let Ok(conf_path) = default_rclone_config_path() {
+        if conf_path.is_file() {
+            fs::remove_file(conf_path)?;
+        }
     }
     Ok(inspect_drive(root, folder))
 }
@@ -1018,10 +1025,10 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
     let folder = validate_drive_folder(folder)?;
     let colab_bin = find_colab_binary_in(Some(root))
         .ok_or_else(|| Error::Invalid("Chưa tìm thấy Colab CLI trên máy.".into()))?;
-    let conf_path = default_rclone_config_path()?;
-    if !rclone_config_connected(&conf_path) {
+    let Some((conf_text, _)) = load_rclone_config() else {
         return Err(Error::Invalid("Chưa kết nối Google Drive.".into()));
-    }
+    };
+    let conf_tmp = crate::secrets::temp_secret_file(&conf_text)?;
 
     let mut new_cmd = Command::new(&colab_bin);
     new_cmd.args(["--auth", "oauth2", "new", "-s", WARMUP_SESSION_NAME]);
@@ -1059,7 +1066,7 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
     let mut up_conf = Command::new(&colab_bin);
     up_conf
         .args(["--auth", "oauth2", "upload", "-s", WARMUP_SESSION_NAME])
-        .arg(&conf_path)
+        .arg(conf_tmp.path())
         .arg("/content/fw_warmup/.rclone.conf");
     let up_out = run_command_timeout(&mut up_conf, Duration::from_secs(60), None)?;
     if !up_out.status.success() {
@@ -1115,7 +1122,8 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
             "    os.environ['HF_XET_HIGH_PERFORMANCE'] = '1'\n",
             "    rclone_bin = shutil.which('rclone') or '/usr/local/bin/rclone'\n",
             "    if not os.path.isfile(rclone_bin):\n",
-            "        data = urllib.request.urlopen('https://downloads.rclone.org/rclone-current-linux-amd64.zip', timeout=90).read()\n",
+            "        req = urllib.request.Request('https://downloads.rclone.org/rclone-current-linux-amd64.zip', headers={{'User-Agent': 'curl/8.0'}})\n",
+            "        data = urllib.request.urlopen(req, timeout=90).read()\n",
             "        with zipfile.ZipFile(io.BytesIO(data)) as zf:\n",
             "            member = next((n for n in zf.namelist() if n.endswith('/rclone')), None)\n",
             "            with open('/usr/local/bin/rclone', 'wb') as f:\n",
@@ -1561,36 +1569,23 @@ pub fn validate_hf_token_format(token: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-pub fn save_hf_token(token: &str) -> Result<PathBuf> {
+pub fn save_hf_token(token: &str) -> Result<()> {
     let clean = validate_hf_token_format(token)?;
-    let path = default_hf_token_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    crate::secrets::set_secret(crate::secrets::HF_TOKEN_KEY, &clean)?;
+    if let Ok(legacy) = default_hf_token_path() {
+        if legacy.is_file() {
+            let _ = fs::remove_file(legacy);
         }
     }
-    let parent = path
-        .parent()
-        .ok_or(Error::Unavailable("Đường dẫn lưu token không hợp lệ."))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(clean.as_bytes())?;
-    temp.as_file().sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?;
-    }
-    temp.persist(&path).map_err(|err| err.error)?;
-    Ok(path)
+    Ok(())
 }
 
 pub fn clear_hf_token() -> Result<()> {
-    let path = default_hf_token_path()?;
-    if path.is_file() {
-        fs::remove_file(path)?;
+    let _ = crate::secrets::delete_secret(crate::secrets::HF_TOKEN_KEY);
+    if let Ok(path) = default_hf_token_path() {
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
     }
     Ok(())
 }
