@@ -71,6 +71,16 @@ pub enum DraftField {
     DubVoice(bool),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum GlossarySavedKind {
+    Created,
+    Renamed,
+    TermAdded,
+    TermUpdated,
+    TermDeleted,
+    SavedFromJob,
+}
+
 #[derive(Debug)]
 pub struct Draft {
     pub settings: Settings,
@@ -99,7 +109,7 @@ impl Draft {
         let glossary = self.glossary.text().trim_end_matches('\n').to_string();
         if self.settings.title.trim().is_empty()
             || self.settings.title.chars().count() > 120
-            || glossary.chars().count() > 4000
+            || glossary.chars().count() > MAX_GLOSSARY_CHARS
             || !(1..=180).contains(&minutes)
             || !(0.0..=100.0).contains(&budget)
             || (self.settings.dub_voice
@@ -181,7 +191,7 @@ impl BatchDraft {
             || !self.consent
             || matches!(self.profile, Profile::LocalOnly)
             || matches!(self.privacy, Privacy::Restricted)
-            || glossary.chars().count() > 4000
+            || glossary.chars().count() > MAX_GLOSSARY_CHARS
             || !(1..=180).contains(&minutes)
             || !(0.0..=100.0).contains(&budget)
             || (self.dub_voice && !matches!(self.target_lang, Language::Vi | Language::En))
@@ -264,6 +274,15 @@ pub enum Modal {
         format: ExportFormat,
         preview: Option<ExportPreview>,
     },
+    GlossaryForm {
+        id: Option<String>,
+        name: String,
+        domain: String,
+    },
+    DeleteGlossary {
+        id: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -277,7 +296,7 @@ pub enum Change {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Boot(Reply<(Vec<Job>, Health)>),
+    Boot(Reply<(Vec<Job>, Vec<Glossary>, Health)>),
     UiLanguage(Language),
     DefaultSourceLanguage(SourceLanguage),
     DefaultTargetLanguage(Language),
@@ -360,6 +379,27 @@ pub enum Message {
     HealthLoaded(Health),
     SetLiveProvider(bool),
     ProviderChanged(Reply<Health>),
+    SelectGlossary(String),
+    NewGlossary,
+    RenameGlossary(String),
+    GlossaryFormName(String),
+    GlossaryFormDomain(String),
+    SubmitGlossaryForm,
+    RequestDeleteGlossary(String),
+    ConfirmDeleteGlossary(String),
+    GlossaryDeleted(String, Reply<()>),
+    GlossarySaved(GlossarySavedKind, Reply<Glossary>),
+    TermSource(String),
+    TermTarget(String),
+    EditGlossaryTerm(usize),
+    CancelEditGlossaryTerm,
+    SaveGlossaryTerm,
+    DeleteGlossaryTerm(usize),
+    SaveJobGlossary(String),
+    ApplyGlossaryToDraft(String),
+    ClearDraftGlossary,
+    ApplyGlossaryToBatch(String),
+    ClearBatchGlossary,
 }
 
 pub struct App {
@@ -397,6 +437,11 @@ pub struct App {
     yt_queue: VecDeque<(YoutubeItem, usize, usize)>,
     pub yt_active: Option<(String, usize, usize)>,
     yt_imported: usize,
+    pub glossaries: Vec<Glossary>,
+    pub selected_glossary: Option<String>,
+    pub term_source: String,
+    pub term_target: String,
+    pub editing_term: Option<usize>,
 }
 
 fn result<T>(value: localizer_core::Result<T>) -> Reply<T> {
@@ -495,7 +540,11 @@ impl App {
                 background(
                     move || {
                         result(service.seed_demo())?;
-                        Ok((result(service.list())?, service.health()))
+                        Ok((
+                            result(service.list())?,
+                            result(service.list_glossaries())?,
+                            service.health(),
+                        ))
                     },
                     Message::Boot,
                 )
@@ -537,6 +586,11 @@ impl App {
                 yt_queue: VecDeque::new(),
                 yt_active: None,
                 yt_imported: 0,
+                glossaries: Vec::new(),
+                selected_glossary: None,
+                term_source: String::new(),
+                term_target: String::new(),
+                editing_term: None,
             },
             task,
         )
@@ -702,6 +756,17 @@ impl App {
             .unwrap_or(42);
     }
 
+    pub fn selected_glossary(&self) -> Option<&Glossary> {
+        self.glossaries
+            .iter()
+            .find(|glossary| Some(glossary.id.as_str()) == self.selected_glossary.as_deref())
+    }
+
+    fn put_glossary(&mut self, glossary: Glossary) {
+        self.glossaries.retain(|old| old.id != glossary.id);
+        self.glossaries.insert(0, glossary);
+    }
+
     fn put(&mut self, job: Job) {
         self.jobs.retain(|old| old.id != job.id);
         self.jobs.push(job);
@@ -859,8 +924,10 @@ impl App {
             Message::Boot(reply) => {
                 self.loading = false;
                 match reply {
-                    Ok((jobs, health)) => {
+                    Ok((jobs, glossaries, health)) => {
                         self.jobs = jobs;
+                        self.glossaries = glossaries;
+                        self.selected_glossary = self.glossaries.first().map(|g| g.id.clone());
                         self.health = Some(health);
                         if let Some(job) = self.jobs.first() {
                             self.pick(job.id.clone());
@@ -1869,6 +1936,313 @@ impl App {
                     Err(error) => self.error(error),
                 }
             }
+            Message::SelectGlossary(id) => {
+                self.selected_glossary = Some(id);
+                self.term_source.clear();
+                self.term_target.clear();
+                self.editing_term = None;
+                self.notice = None;
+            }
+            Message::NewGlossary if !self.busy && self.modal.is_none() => {
+                self.notice = None;
+                self.modal = Some(Modal::GlossaryForm {
+                    id: None,
+                    name: String::new(),
+                    domain: DOMAINS[0].into(),
+                });
+            }
+            Message::NewGlossary => {}
+            Message::RenameGlossary(id) if !self.busy && self.modal.is_none() => {
+                if let Some(glossary) = self.glossaries.iter().find(|g| g.id == id) {
+                    self.notice = None;
+                    self.modal = Some(Modal::GlossaryForm {
+                        id: Some(glossary.id.clone()),
+                        name: glossary.name.clone(),
+                        domain: glossary.domain.clone(),
+                    });
+                }
+            }
+            Message::RenameGlossary(_) => {}
+            Message::GlossaryFormName(value) => {
+                if let Some(Modal::GlossaryForm { name, .. }) = &mut self.modal {
+                    *name = value;
+                }
+            }
+            Message::GlossaryFormDomain(value) => {
+                if let Some(Modal::GlossaryForm { domain, .. }) = &mut self.modal {
+                    *domain = value;
+                }
+            }
+            Message::SubmitGlossaryForm if !self.busy => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let (id, name, domain) = match &self.modal {
+                    Some(Modal::GlossaryForm { id, name, domain }) => {
+                        (id.clone(), name.trim().to_string(), domain.clone())
+                    }
+                    _ => return Task::none(),
+                };
+                if name.is_empty() {
+                    self.error("Hãy nhập tên bộ từ điển.".into());
+                    return Task::none();
+                }
+                self.busy = true;
+                self.notice = None;
+                if let Some(existing_id) = id {
+                    let entries = self
+                        .glossaries
+                        .iter()
+                        .find(|g| g.id == existing_id)
+                        .map(|g| g.entries.clone())
+                        .unwrap_or_default();
+                    return background(
+                        move || {
+                            result(service.update_glossary(&existing_id, name, domain, entries))
+                        },
+                        |reply| Message::GlossarySaved(GlossarySavedKind::Renamed, reply),
+                    );
+                }
+                return background(
+                    move || result(service.create_glossary(name, domain, Vec::new())),
+                    |reply| Message::GlossarySaved(GlossarySavedKind::Created, reply),
+                );
+            }
+            Message::SubmitGlossaryForm => {}
+            Message::RequestDeleteGlossary(id) if !self.busy => {
+                if let Some(glossary) = self.glossaries.iter().find(|g| g.id == id) {
+                    self.notice = None;
+                    self.modal = Some(Modal::DeleteGlossary {
+                        id: glossary.id.clone(),
+                        name: glossary.name.clone(),
+                    });
+                }
+            }
+            Message::RequestDeleteGlossary(_) => {}
+            Message::ConfirmDeleteGlossary(id) if !self.busy => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                self.busy = true;
+                self.notice = None;
+                let target = id.clone();
+                return background(
+                    move || result(service.delete_glossary(&id)),
+                    move |reply| Message::GlossaryDeleted(target.clone(), reply),
+                );
+            }
+            Message::ConfirmDeleteGlossary(_) => {}
+            Message::GlossaryDeleted(id, reply) => {
+                self.busy = false;
+                match reply {
+                    Ok(()) => {
+                        self.glossaries.retain(|g| g.id != id);
+                        if self.selected_glossary.as_deref() == Some(id.as_str()) {
+                            self.selected_glossary = self.glossaries.first().map(|g| g.id.clone());
+                            self.term_source.clear();
+                            self.term_target.clear();
+                            self.editing_term = None;
+                        }
+                        self.modal = None;
+                        self.success("Đã xóa bộ từ điển.");
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::TermSource(value) => self.term_source = value,
+            Message::TermTarget(value) => self.term_target = value,
+            Message::EditGlossaryTerm(idx) => {
+                if let Some(entry) = self
+                    .selected_glossary()
+                    .and_then(|g| g.entries.get(idx))
+                    .cloned()
+                {
+                    self.term_source = entry.source;
+                    self.term_target = entry.target;
+                    self.editing_term = Some(idx);
+                    self.notice = None;
+                }
+            }
+            Message::CancelEditGlossaryTerm => {
+                self.term_source.clear();
+                self.term_target.clear();
+                self.editing_term = None;
+            }
+            Message::SaveGlossaryTerm if !self.busy => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let Some(glossary) = self.selected_glossary().cloned() else {
+                    return Task::none();
+                };
+                let source = self.term_source.trim().to_string();
+                let target = self.term_target.trim().to_string();
+                if source.is_empty() || target.is_empty() {
+                    self.error("Hãy nhập cả thuật ngữ gốc và bản dịch.".into());
+                    return Task::none();
+                }
+                let mut entries = glossary.entries;
+                let kind = if let Some(idx) = self.editing_term.filter(|&i| i < entries.len()) {
+                    entries[idx] = GlossaryEntry { source, target };
+                    GlossarySavedKind::TermUpdated
+                } else {
+                    entries.push(GlossaryEntry { source, target });
+                    GlossarySavedKind::TermAdded
+                };
+                self.busy = true;
+                self.notice = None;
+                let id = glossary.id;
+                let name = glossary.name;
+                let domain = glossary.domain;
+                return background(
+                    move || result(service.update_glossary(&id, name, domain, entries)),
+                    move |reply| Message::GlossarySaved(kind, reply),
+                );
+            }
+            Message::SaveGlossaryTerm => {}
+            Message::DeleteGlossaryTerm(idx) if !self.busy => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let Some(glossary) = self.selected_glossary().cloned() else {
+                    return Task::none();
+                };
+                if idx >= glossary.entries.len() {
+                    return Task::none();
+                }
+                let mut entries = glossary.entries;
+                entries.remove(idx);
+                if let Some(editing) = self.editing_term {
+                    if editing == idx {
+                        self.editing_term = None;
+                        self.term_source.clear();
+                        self.term_target.clear();
+                    } else if editing > idx {
+                        self.editing_term = Some(editing - 1);
+                    }
+                }
+                self.busy = true;
+                self.notice = None;
+                let id = glossary.id;
+                let name = glossary.name;
+                let domain = glossary.domain;
+                return background(
+                    move || result(service.update_glossary(&id, name, domain, entries)),
+                    |reply| Message::GlossarySaved(GlossarySavedKind::TermDeleted, reply),
+                );
+            }
+            Message::DeleteGlossaryTerm(_) => {}
+            Message::SaveJobGlossary(job_id) if !self.busy => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let Some(job) = self.jobs.iter().find(|job| job.id == job_id) else {
+                    return Task::none();
+                };
+                let entries = parse_glossary_entries(&job.settings.glossary);
+                if entries.is_empty() {
+                    return Task::none();
+                }
+                let name: String = job.settings.title.trim().chars().take(100).collect();
+                let domain = job.settings.domain.clone();
+                self.busy = true;
+                self.notice = None;
+                return background(
+                    move || result(service.create_glossary(name, domain, entries)),
+                    |reply| Message::GlossarySaved(GlossarySavedKind::SavedFromJob, reply),
+                );
+            }
+            Message::SaveJobGlossary(_) => {}
+            Message::GlossarySaved(kind, reply) => {
+                self.busy = false;
+                match reply {
+                    Ok(glossary) => {
+                        if matches!(self.modal, Some(Modal::GlossaryForm { .. })) {
+                            self.modal = None;
+                        }
+                        let name = glossary.name.clone();
+                        let len = glossary.entries.len();
+                        self.selected_glossary = Some(glossary.id.clone());
+                        self.put_glossary(glossary);
+                        match kind {
+                            GlossarySavedKind::Created | GlossarySavedKind::SavedFromJob => {
+                                self.term_source.clear();
+                                self.term_target.clear();
+                                self.editing_term = None;
+                                self.success(&self.tr_args("Đã tạo bộ từ điển “{0}”.", &[&name]));
+                            }
+                            GlossarySavedKind::Renamed => {
+                                self.success("Đã lưu bộ từ điển.");
+                            }
+                            GlossarySavedKind::TermAdded | GlossarySavedKind::TermUpdated => {
+                                self.term_source.clear();
+                                self.term_target.clear();
+                                self.editing_term = None;
+                                self.success("Đã cập nhật thuật ngữ.");
+                            }
+                            GlossarySavedKind::TermDeleted => {
+                                if self.editing_term.is_some_and(|i| i >= len) {
+                                    self.editing_term = None;
+                                }
+                                self.success("Đã xóa thuật ngữ.");
+                            }
+                        }
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::ApplyGlossaryToDraft(id) => {
+                let Some(glossary) = self.glossaries.iter().find(|g| g.id == id).cloned() else {
+                    return Task::none();
+                };
+                if let Some(draft) = &mut self.draft {
+                    let merged =
+                        merge_glossary_text(&draft.glossary.text(), &glossary.render_text());
+                    if merged.chars().count() > MAX_GLOSSARY_CHARS {
+                        self.error("Bộ từ điển vượt quá giới hạn ký tự cho phép.".into());
+                        return Task::none();
+                    }
+                    draft.glossary = text_editor::Content::with_text(&merged);
+                    draft.advanced = true;
+                    draft.settings.simulated_consent = false;
+                    self.success(&self.tr_args(
+                        "Đã áp dụng bộ từ điển “{0}” ({1} thuật ngữ).",
+                        &[&glossary.name, &glossary.entries.len()],
+                    ));
+                }
+            }
+            Message::ClearDraftGlossary => {
+                if let Some(draft) = &mut self.draft {
+                    draft.glossary = text_editor::Content::new();
+                    draft.settings.simulated_consent = false;
+                }
+            }
+            Message::ApplyGlossaryToBatch(id) => {
+                let Some(glossary) = self.glossaries.iter().find(|g| g.id == id).cloned() else {
+                    return Task::none();
+                };
+                if let Some(Modal::Batch(draft)) = &mut self.modal {
+                    let merged =
+                        merge_glossary_text(&draft.glossary.text(), &glossary.render_text());
+                    if merged.chars().count() > MAX_GLOSSARY_CHARS {
+                        self.error("Bộ từ điển vượt quá giới hạn ký tự cho phép.".into());
+                        return Task::none();
+                    }
+                    draft.glossary = text_editor::Content::with_text(&merged);
+                    draft.advanced = true;
+                    draft.consent = false;
+                    self.success(&self.tr_args(
+                        "Đã áp dụng bộ từ điển “{0}” ({1} thuật ngữ).",
+                        &[&glossary.name, &glossary.entries.len()],
+                    ));
+                }
+            }
+            Message::ClearBatchGlossary => {
+                if let Some(Modal::Batch(draft)) = &mut self.modal {
+                    draft.glossary = text_editor::Content::new();
+                    draft.consent = false;
+                }
+            }
         }
         Task::none()
     }
@@ -1959,6 +2333,11 @@ mod tests {
             yt_queue: VecDeque::new(),
             yt_active: None,
             yt_imported: 0,
+            glossaries: Vec::new(),
+            selected_glossary: None,
+            term_source: String::new(),
+            term_target: String::new(),
+            editing_term: None,
         };
 
         let _ = app.update(Message::Start);
@@ -1998,5 +2377,113 @@ mod tests {
         assert_eq!(app.jobs.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glossary_quick_picker_merges_and_clears_for_draft_and_batch() {
+        let mut settings = demo::project().settings;
+        settings.glossary = "gradient descent → hạ gradient\nEpoch → kỷ nguyên".into();
+        let mut draft = Draft::new(settings);
+        draft.set(DraftField::Consent(true));
+        let mut batch = BatchDraft::new(vec!["job-1".into()], Prefs::default());
+        batch.glossary = text_editor::Content::with_text("Epoch → vòng lặp cũ\nloss → hàm mất mát");
+        batch.consent = true;
+
+        let shared = Glossary {
+            id: "gls-1".into(),
+            name: "AI & ML".into(),
+            domain: "Kỹ thuật phần mềm".into(),
+            entries: vec![
+                GlossaryEntry {
+                    source: "epoch".into(),
+                    target: "kỷ nguyên mới".into(),
+                },
+                GlossaryEntry {
+                    source: "overfitting".into(),
+                    target: "quá khớp".into(),
+                },
+            ],
+            updated_at: 1,
+        };
+
+        let mut app = App {
+            service: None,
+            prefs: Prefs::default(),
+            jobs: Vec::new(),
+            health: None,
+            loading: false,
+            notice: None,
+            page: Page::Detail,
+            selected: None,
+            search: String::new(),
+            review_search: String::new(),
+            draft: Some(draft),
+            layer: Layer::Translation,
+            segment: None,
+            resolved: false,
+            modal: Some(Modal::Batch(batch)),
+            player: None,
+            position: 0,
+            captions: false,
+            pad_pct: 15,
+            font_size: 20,
+            max_line: 42,
+            fullscreen: false,
+            size: Size::new(1440.0, 960.0),
+            id: None,
+            busy: false,
+            pending_job: None,
+            pulse: 0,
+            step_started_at: None,
+            loading_player: false,
+            polling: false,
+            nav_open: false,
+            yt_queue: VecDeque::new(),
+            yt_active: None,
+            yt_imported: 0,
+            glossaries: vec![shared],
+            selected_glossary: Some("gls-1".into()),
+            term_source: String::new(),
+            term_target: String::new(),
+            editing_term: None,
+        };
+
+        let _ = app.update(Message::ApplyGlossaryToDraft("gls-1".into()));
+        let d = app.draft.as_ref().unwrap();
+        assert!(d.advanced);
+        assert!(!d.settings.simulated_consent);
+        let d_entries = parse_glossary_entries(&d.glossary.text());
+        assert_eq!(d_entries.len(), 3);
+        assert_eq!(d_entries[1].target, "kỷ nguyên mới");
+
+        let _ = app.update(Message::ClearDraftGlossary);
+        assert!(app
+            .draft
+            .as_ref()
+            .unwrap()
+            .glossary
+            .text()
+            .trim()
+            .is_empty());
+        assert!(!app.draft.as_ref().unwrap().settings.simulated_consent);
+
+        let _ = app.update(Message::ApplyGlossaryToBatch("gls-1".into()));
+        if let Some(Modal::Batch(b)) = &app.modal {
+            assert!(b.advanced);
+            assert!(!b.consent);
+            let b_entries = parse_glossary_entries(&b.glossary.text());
+            assert_eq!(b_entries.len(), 3);
+            assert_eq!(b_entries[0].target, "kỷ nguyên mới");
+        } else {
+            panic!("expected batch modal");
+        }
+
+        let _ = app.update(Message::ClearBatchGlossary);
+        if let Some(Modal::Batch(b)) = &app.modal {
+            assert!(b.glossary.text().trim().is_empty());
+            assert!(!b.consent);
+        } else {
+            panic!("expected batch modal");
+        }
     }
 }

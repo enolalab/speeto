@@ -688,60 +688,347 @@ fn project_list(app: &App, queue: bool) -> Ui<'_> {
 
 fn glossary(app: &App) -> Ui<'_> {
     let query = app.search.trim().to_lowercase();
-    let mut list = column![
-        heading(
-            app.tr("Từ điển"),
-            app.tr("Thuật ngữ và cách dịch được lưu theo dự án.")
-        ),
-        input(app.tr("Tìm thuật ngữ…"), &app.search, Message::Search).width(320),
+    let mut page = column![
+        row![
+            heading(
+                app.tr("Từ điển"),
+                app.tr("Tạo và quản lý các bộ từ điển dùng chung cho bài giảng và chạy hàng loạt.")
+            ),
+            Space::with_width(Fill),
+            command(
+                app.tr("＋  Tạo bộ từ điển"),
+                (!app.busy).then_some(Message::NewGlossary),
+                Button::Primary
+            ),
+        ]
+        .align_y(alignment::Vertical::Center),
+        input(
+            app.tr("Tìm bộ từ điển hoặc thuật ngữ…"),
+            &app.search,
+            Message::Search
+        )
+        .width(340),
     ]
     .spacing(14);
-    let mut found = false;
-    for job in &app.jobs {
-        for line in job.settings.glossary.lines() {
-            let Some((term, definition)) = line
-                .split_once('→')
-                .or_else(|| line.split_once(" => "))
-                .or_else(|| line.split_once(" = "))
-            else {
-                continue;
-            };
-            if !format!("{line} {}", app.tr(&job.settings.domain))
-                .to_lowercase()
-                .contains(&query)
-            {
-                continue;
+
+    let matching_glossaries: Vec<&Glossary> = app
+        .glossaries
+        .iter()
+        .filter(|g| {
+            if query.is_empty() {
+                return true;
             }
-            found = true;
-            list = list.push(
+            g.name.to_lowercase().contains(&query)
+                || g.domain.to_lowercase().contains(&query)
+                || app.tr(&g.domain).to_lowercase().contains(&query)
+                || g.entries.iter().any(|entry| {
+                    entry.source.to_lowercase().contains(&query)
+                        || entry.target.to_lowercase().contains(&query)
+                })
+        })
+        .collect();
+
+    let mut left = column![label(app.tr("BỘ TỪ ĐIỂN ĐÃ LƯU"), 10, MUTED)].spacing(8);
+    if app.glossaries.is_empty() {
+        left = left.push(
+            card(title(
+                app.tr("Chưa có bộ từ điển nào"),
+                app.tr("Tạo bộ từ điển đầu tiên để tái sử dụng cho nhiều bài giảng và batch."),
+            ))
+            .padding(18),
+        );
+    } else if matching_glossaries.is_empty() {
+        left = left.push(
+            card(title(
+                app.tr("Không tìm thấy bộ từ điển phù hợp."),
+                app.tr("Thử từ khóa khác hoặc tạo bộ từ điển mới."),
+            ))
+            .padding(16),
+        );
+    } else {
+        for g in matching_glossaries {
+            let active = app.selected_glossary.as_deref() == Some(g.id.as_str());
+            let meta = app.tr_args(
+                "{0} · {1} thuật ngữ",
+                &[&app.tr(&g.domain), &g.entries.len()],
+            );
+            let item = button(
+                column![bold(&g.name, 13, TEXT), label(meta, 11, MUTED)]
+                    .spacing(3)
+                    .width(Fill),
+            )
+            .width(Fill)
+            .padding([11, 13])
+            .on_press(Message::SelectGlossary(g.id.clone()))
+            .style(move |_: &Theme, status| {
+                let (bg, edge) = if active {
+                    (DARK_GREEN, color!(0x43543b))
+                } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                    (color!(0x22252b), LINE)
+                } else {
+                    (PANEL, LINE)
+                };
+                button::Style {
+                    background: Some(bg.into()),
+                    border: border(edge, 10.0),
+                    text_color: TEXT,
+                    ..Default::default()
+                }
+            });
+            left = left.push(item);
+        }
+    }
+
+    let right: Ui<'_> = if let Some(selected) = app.selected_glossary() {
+        let count_text = app.tr_args(
+            "{0} · {1} thuật ngữ",
+            &[&app.tr(&selected.domain), &selected.entries.len()],
+        );
+        let header = card(
+            row![
+                title(&selected.name, count_text).width(Fill),
+                command(
+                    app.tr("Đổi tên"),
+                    (!app.busy).then_some(Message::RenameGlossary(selected.id.clone())),
+                    Button::Secondary
+                ),
+                command(
+                    app.tr("Xóa bộ từ điển"),
+                    (!app.busy).then_some(Message::RequestDeleteGlossary(selected.id.clone())),
+                    Button::Danger
+                ),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding(14);
+
+        let term_actions = if app.editing_term.is_some() {
+            row![
+                Space::with_width(Fill),
+                command(
+                    app.tr("Hủy"),
+                    (!app.busy).then_some(Message::CancelEditGlossaryTerm),
+                    Button::Secondary
+                ),
+                command(
+                    app.tr("✓  Lưu thuật ngữ"),
+                    (!app.busy
+                        && !app.term_source.trim().is_empty()
+                        && !app.term_target.trim().is_empty())
+                    .then_some(Message::SaveGlossaryTerm),
+                    Button::Primary
+                ),
+            ]
+            .spacing(8)
+        } else {
+            row![
+                Space::with_width(Fill),
+                command(
+                    app.tr("＋  Thêm thuật ngữ"),
+                    (!app.busy
+                        && !app.term_source.trim().is_empty()
+                        && !app.term_target.trim().is_empty())
+                    .then_some(Message::SaveGlossaryTerm),
+                    Button::Primary
+                ),
+            ]
+            .spacing(8)
+        };
+
+        let term_form = card(
+            column![
+                row![
+                    field(
+                        app.tr("Thuật ngữ gốc"),
+                        input(
+                            app.tr("Nhập thuật ngữ nguồn…"),
+                            &app.term_source,
+                            Message::TermSource
+                        )
+                        .on_submit(Message::SaveGlossaryTerm)
+                    ),
+                    field(
+                        app.tr("Bản dịch ưu tiên"),
+                        input(
+                            app.tr("Nhập bản dịch ưu tiên…"),
+                            &app.term_target,
+                            Message::TermTarget
+                        )
+                        .on_submit(Message::SaveGlossaryTerm)
+                    ),
+                ]
+                .spacing(10),
+                term_actions,
+            ]
+            .spacing(10),
+        )
+        .padding(14);
+
+        let meta_matches = !query.is_empty()
+            && (selected.name.to_lowercase().contains(&query)
+                || selected.domain.to_lowercase().contains(&query)
+                || app.tr(&selected.domain).to_lowercase().contains(&query));
+        let matching_entries: Vec<(usize, &GlossaryEntry)> = selected
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                query.is_empty()
+                    || entry.source.to_lowercase().contains(&query)
+                    || entry.target.to_lowercase().contains(&query)
+            })
+            .collect();
+        let display_entries: Vec<(usize, &GlossaryEntry)> =
+            if matching_entries.is_empty() && meta_matches {
+                selected.entries.iter().enumerate().collect()
+            } else {
+                matching_entries
+            };
+
+        let mut entry_list = column![].spacing(6).width(Fill);
+        if selected.entries.is_empty() {
+            entry_list = entry_list.push(label(
+                app.tr("Bộ từ điển này chưa có thuật ngữ nào."),
+                12,
+                MUTED,
+            ));
+        } else if display_entries.is_empty() {
+            entry_list = entry_list.push(label(app.tr("Chưa tìm thấy thuật ngữ"), 12, MUTED));
+        } else {
+            for (orig_idx, entry) in display_entries {
+                let is_editing = app.editing_term == Some(orig_idx);
+                entry_list = entry_list.push(
+                    container(
+                        row![
+                            bold(&entry.source, 13, TEXT).width(Fill),
+                            label("→", 12, MUTED),
+                            bold(&entry.target, 13, ACCENT).width(Fill),
+                            command(
+                                app.tr("Sửa"),
+                                (!app.busy).then_some(Message::EditGlossaryTerm(orig_idx)),
+                                if is_editing {
+                                    Button::Selected
+                                } else {
+                                    Button::Flat
+                                }
+                            ),
+                            command(
+                                app.tr("Xóa"),
+                                (!app.busy).then_some(Message::DeleteGlossaryTerm(orig_idx)),
+                                Button::Danger
+                            ),
+                        ]
+                        .spacing(8)
+                        .align_y(alignment::Vertical::Center),
+                    )
+                    .width(Fill)
+                    .padding([8, 12])
+                    .style(move |_| {
+                        if is_editing {
+                            painted(DARK_GREEN, color!(0x43543b), 8.0)
+                        } else {
+                            painted(BG, LINE, 8.0)
+                        }
+                    }),
+                );
+            }
+        }
+
+        let char_count = selected.render_text().chars().count();
+        let entries_card = card(
+            column![
+                scrolled(entry_list)
+                    .width(Fill)
+                    .height(Length::Fixed(310.0)),
+                horizontal_rule(1),
+                label(
+                    app.tr_args(
+                        "Độ dài: {0} / {1} ký tự",
+                        &[&char_count, &MAX_GLOSSARY_CHARS],
+                    ),
+                    11,
+                    MUTED
+                ),
+            ]
+            .spacing(10),
+        )
+        .padding(14);
+
+        column![header, term_form, entries_card]
+            .spacing(12)
+            .width(Fill)
+            .into()
+    } else if !app.glossaries.is_empty() {
+        card(title(
+            app.tr("Chọn bộ từ điển"),
+            app.tr("Chọn bộ từ điển ở bên trái để xem và chỉnh sửa thuật ngữ."),
+        ))
+        .padding(24)
+        .into()
+    } else {
+        card(title(
+            app.tr("Chưa có bộ từ điển nào"),
+            app.tr("Thêm thuật ngữ trong phần thiết lập bài giảng."),
+        ))
+        .padding(24)
+        .into()
+    };
+
+    let manager: Ui<'_> = if app.size.width >= 1040.0 {
+        row![left.width(300), right].spacing(16).into()
+    } else {
+        column![left, right].spacing(14).into()
+    };
+    page = page.push(manager);
+
+    let project_glossaries: Vec<(&Job, usize)> = app
+        .jobs
+        .iter()
+        .filter_map(|job| {
+            let count = parse_glossary_entries(&job.settings.glossary).len();
+            (count > 0).then_some((job, count))
+        })
+        .collect();
+    if !project_glossaries.is_empty() {
+        let mut section = column![
+            horizontal_rule(1),
+            heading(
+                app.tr("Thuật ngữ đang dùng trong dự án"),
+                app.tr("Lưu thuật ngữ từ dự án thành bộ từ điển dùng chung.")
+            ),
+        ]
+        .spacing(10);
+        for (job, count) in project_glossaries {
+            let meta = app.tr_args(
+                "{0} · {1} thuật ngữ",
+                &[&app.tr(&job.settings.domain), &count],
+            );
+            section = section.push(
                 card(
                     row![
-                        title(term.trim(), app.tr(&job.settings.domain)),
-                        Space::with_width(Fill),
-                        bold(definition.trim(), 13, ACCENT),
+                        title(&job.settings.title, meta).width(Fill),
+                        command(
+                            app.tr("Lưu thành bộ từ điển"),
+                            (!app.busy).then_some(Message::SaveJobGlossary(job.id.clone())),
+                            Button::Selected
+                        ),
                         action(
                             app.tr("Mở dự án"),
                             Message::Open(job.id.clone()),
                             Button::Secondary
                         ),
                     ]
-                    .spacing(12)
+                    .spacing(8)
                     .align_y(alignment::Vertical::Center),
                 )
                 .padding(12),
             );
         }
+        page = page.push(section);
     }
-    if !found {
-        list = list.push(
-            card(title(
-                app.tr("Chưa tìm thấy thuật ngữ"),
-                app.tr("Thêm thuật ngữ trong phần thiết lập bài giảng."),
-            ))
-            .padding(24),
-        );
-    }
-    list.into()
+
+    page.into()
 }
 
 fn settings(app: &App) -> Ui<'_> {
@@ -936,6 +1223,64 @@ fn context_picker<'a>(
         .collect();
     let selected = options.iter().find(|choice| choice.0 == selected).cloned();
     dropdown(options, selected, move |choice| on_select(choice.0.into()))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GlossaryChoice {
+    id: String,
+    label: String,
+}
+
+impl std::fmt::Display for GlossaryChoice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.label)
+    }
+}
+
+fn glossary_picker_row<'a>(
+    app: &App,
+    has_text: bool,
+    on_pick: impl Fn(String) -> Message + 'a,
+    on_clear: Message,
+    show_manage: bool,
+) -> Ui<'a> {
+    let options: Vec<GlossaryChoice> = app
+        .glossaries
+        .iter()
+        .map(|g| GlossaryChoice {
+            id: g.id.clone(),
+            label: app.tr_args("{0} · {1} thuật ngữ", &[&g.name, &g.entries.len()]),
+        })
+        .collect();
+    let mut controls = row![].spacing(8).align_y(alignment::Vertical::Center);
+    if !options.is_empty() {
+        controls = controls.push(
+            pick_list(options, None::<GlossaryChoice>, move |choice| {
+                on_pick(choice.id)
+            })
+            .placeholder(app.tr("Chọn nhanh bộ từ điển…"))
+            .width(Fill)
+            .text_size(12)
+            .style(select_style)
+            .text_shaping(text::Shaping::Advanced)
+            .menu_style(menu_style),
+        );
+    }
+    if has_text {
+        controls = controls.push(command(
+            app.tr("Xóa trắng"),
+            (!app.busy).then_some(on_clear),
+            Button::Flat,
+        ));
+    }
+    if show_manage {
+        controls = controls.push(action(
+            app.tr("Quản lý"),
+            Message::Go(Page::Glossary),
+            Button::Secondary,
+        ));
+    }
+    controls.into()
 }
 
 fn source_label(app: &App, source: SourceLanguage) -> &'static str {
@@ -1312,6 +1657,16 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
             }
             form = form.push(card(sample).padding(10));
         }
+        form = form.push(field(
+            app.tr("Bộ từ điển áp dụng"),
+            glossary_picker_row(
+                app,
+                !draft.glossary.text().trim().is_empty(),
+                Message::ApplyGlossaryToDraft,
+                Message::ClearDraftGlossary,
+                true,
+            ),
+        ));
         form = form.push(action(
             if live {
                 app.tr("⌄  Từ điển dự án")
@@ -2529,11 +2884,26 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                     ),
                 ]
                 .spacing(10),
-                action(
-                    app.tr("⌄  Từ điển thuật ngữ dùng chung"),
-                    Message::BatchAdvanced,
-                    Button::Flat,
-                ),
+            ]
+            .spacing(10);
+            if !app.glossaries.is_empty() {
+                body = body.push(field(
+                    app.tr("Bộ từ điển áp dụng"),
+                    glossary_picker_row(
+                        app,
+                        !draft.glossary.text().trim().is_empty(),
+                        Message::ApplyGlossaryToBatch,
+                        Message::ClearBatchGlossary,
+                        false,
+                    ),
+                ));
+            }
+            body = body.push(action(
+                app.tr("⌄  Từ điển thuật ngữ dùng chung"),
+                Message::BatchAdvanced,
+                Button::Flat,
+            ));
+            body = body.push(
                 checkbox(
                     app.tr("Lồng giọng đọc bằng giọng mẫu (thay audio gốc khi xuất MP4)"),
                     draft.dub_voice,
@@ -2541,8 +2911,7 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                 .size(16)
                 .text_shaping(text::Shaping::Advanced)
                 .on_toggle(|value| Message::BatchField(DraftField::DubVoice(value))),
-            ]
-            .spacing(10);
+            );
 
             if draft.advanced {
                 body = body.push(field(
@@ -2807,6 +3176,80 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                 body.into(),
             )
         }
+        Modal::GlossaryForm { id, name, domain } => {
+            let heading_text = if id.is_some() {
+                app.tr("Đổi tên bộ từ điển")
+            } else {
+                app.tr("Tạo bộ từ điển mới")
+            };
+            (
+                heading_text,
+                app.tr("Đặt tên và chủ đề để dễ chọn nhanh khi cấu hình bài giảng hoặc batch."),
+                column![
+                    field(
+                        app.tr("Tên bộ từ điển"),
+                        input(
+                            app.tr("Ví dụ: AI & Học máy"),
+                            name,
+                            Message::GlossaryFormName
+                        )
+                        .on_submit(Message::SubmitGlossaryForm)
+                    ),
+                    field(
+                        app.tr("Chủ đề"),
+                        context_picker(app, &state::DOMAINS, domain, Message::GlossaryFormDomain)
+                    ),
+                    row![
+                        Space::with_width(Fill),
+                        command(
+                            app.tr("Đóng"),
+                            (!app.busy).then_some(Message::Close),
+                            Button::Secondary
+                        ),
+                        command(
+                            app.tr("✓  Lưu bộ từ điển"),
+                            (!app.busy && !name.trim().is_empty())
+                                .then_some(Message::SubmitGlossaryForm),
+                            Button::Primary
+                        ),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(12)
+                .into(),
+            )
+        }
+        Modal::DeleteGlossary { id, name } => (
+            app.tr("Xóa bộ từ điển?"),
+            app.tr("Các dự án đã dùng thuật ngữ này vẫn giữ nguyên bản sao của mình."),
+            column![
+                label(
+                    app.tr_args("Xóa bộ từ điển “{0}” vĩnh viễn?", &[name]),
+                    12,
+                    MUTED
+                ),
+                row![
+                    Space::with_width(Fill),
+                    command(
+                        app.tr("Quay lại"),
+                        (!app.busy).then_some(Message::Close),
+                        Button::Secondary
+                    ),
+                    command(
+                        if app.busy {
+                            app.tr("Đang xóa…")
+                        } else {
+                            app.tr("Xóa vĩnh viễn")
+                        },
+                        (!app.busy).then_some(Message::ConfirmDeleteGlossary(id.clone())),
+                        Button::Danger
+                    ),
+                ]
+                .spacing(9),
+            ]
+            .spacing(12)
+            .into(),
+        ),
     };
     let mut content = column![
         row![

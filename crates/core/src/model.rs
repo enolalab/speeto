@@ -447,6 +447,82 @@ pub struct BatchSettings {
     pub dub_voice: bool,
 }
 
+pub const MAX_GLOSSARY_CHARS: usize = 12_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GlossaryEntry {
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Glossary {
+    pub id: String,
+    pub name: String,
+    pub domain: String,
+    pub entries: Vec<GlossaryEntry>,
+    pub updated_at: u64,
+}
+
+impl Glossary {
+    pub fn render_text(&self) -> String {
+        format_glossary_entries(&self.entries)
+    }
+}
+
+pub fn format_glossary_entries(entries: &[GlossaryEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| format!("{} → {}", entry.source, entry.target))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn normalize_glossary_entries(entries: Vec<GlossaryEntry>) -> Vec<GlossaryEntry> {
+    let mut result: Vec<GlossaryEntry> = Vec::new();
+    let mut positions = std::collections::HashMap::<String, usize>::new();
+    for entry in entries {
+        let source = entry.source.trim().to_string();
+        let target = entry.target.trim().to_string();
+        if source.is_empty() || target.is_empty() {
+            continue;
+        }
+        let key = source.to_lowercase();
+        let normalized = GlossaryEntry { source, target };
+        if let Some(&pos) = positions.get(&key) {
+            result[pos] = normalized;
+        } else {
+            positions.insert(key, result.len());
+            result.push(normalized);
+        }
+    }
+    result
+}
+
+pub fn parse_glossary_entries(raw: &str) -> Vec<GlossaryEntry> {
+    let mut parsed = Vec::new();
+    for line in raw.lines() {
+        for sep in ["→", " => ", " = ", "=>", "="] {
+            if let Some((source, target)) = line.split_once(sep) {
+                parsed.push(GlossaryEntry {
+                    source: source.trim().to_string(),
+                    target: target.trim().to_string(),
+                });
+                break;
+            }
+        }
+    }
+    normalize_glossary_entries(parsed)
+}
+
+pub fn merge_glossary_text(existing: &str, added: &str) -> String {
+    let mut combined = parse_glossary_entries(existing);
+    combined.extend(parse_glossary_entries(added));
+    format_glossary_entries(&normalize_glossary_entries(combined))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportPreview {

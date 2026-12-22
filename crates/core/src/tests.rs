@@ -666,3 +666,160 @@ fn real_export_video_uses_dubbed_track() {
         "dubbed export truncated: {seconds}s"
     );
 }
+
+#[test]
+fn glossary_parse_and_merge_deduplicates_preserving_order() {
+    let raw = "
+      machine learning → học máy
+      gradient descent => hạ gradient
+      Epoch = kỷ nguyên
+      invalid line without separator
+       → empty source
+      source only =
+      MACHINE LEARNING → học máy nâng cao
+    ";
+    let parsed = parse_glossary_entries(raw);
+    assert_eq!(
+        parsed,
+        vec![
+            GlossaryEntry {
+                source: "MACHINE LEARNING".into(),
+                target: "học máy nâng cao".into(),
+            },
+            GlossaryEntry {
+                source: "gradient descent".into(),
+                target: "hạ gradient".into(),
+            },
+            GlossaryEntry {
+                source: "Epoch".into(),
+                target: "kỷ nguyên".into(),
+            },
+        ]
+    );
+
+    let merged = merge_glossary_text(
+        "gradient descent → hạ gradient\nloss → hàm mất mát",
+        "LOSS → hàm tổn thất\noverfitting → quá khớp",
+    );
+    let merged_entries = parse_glossary_entries(&merged);
+    assert_eq!(
+        merged_entries,
+        vec![
+            GlossaryEntry {
+                source: "gradient descent".into(),
+                target: "hạ gradient".into(),
+            },
+            GlossaryEntry {
+                source: "LOSS".into(),
+                target: "hàm tổn thất".into(),
+            },
+            GlossaryEntry {
+                source: "overfitting".into(),
+                target: "quá khớp".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn glossary_crud_persists_across_reopen_and_migrates_v1_to_v2() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("local");
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Seed a v1 database first to verify clean 1 -> 2 migration.
+    {
+        let db = rusqlite::Connection::open(root.join("state.sqlite3")).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")
+            .unwrap();
+        db.execute_batch(include_str!("../migrations/001.sql"))
+            .unwrap();
+        let v: u32 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(v, 1);
+    }
+
+    let service = Localizer::open(root.clone(), Box::new(FakeMedia), Box::new(MockColab)).unwrap();
+    {
+        let db = rusqlite::Connection::open(root.join("state.sqlite3")).unwrap();
+        let v: u32 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(v, 2);
+    }
+
+    // Fresh workspace seeds starter demo glossary once.
+    service.seed_demo().unwrap();
+    let seeded = service.list_glossaries().unwrap();
+    assert_eq!(seeded.len(), 1);
+    assert_eq!(seeded[0].id, "glossary-demo-orbits");
+    assert_eq!(seeded[0].entries.len(), 3);
+
+    // Reject invalid inputs.
+    assert!(service
+        .create_glossary("   ".into(), "Toán học".into(), Vec::new())
+        .is_err());
+    assert!(service
+        .create_glossary(
+            "Dài".into(),
+            "Toán học".into(),
+            vec![GlossaryEntry {
+                source: "a".repeat(201),
+                target: "b".into(),
+            }]
+        )
+        .is_err());
+
+    // Create, update (rename + dedup), and reopen.
+    let created = service
+        .create_glossary(
+            "AI Cơ bản".into(),
+            "Kỹ thuật phần mềm".into(),
+            vec![GlossaryEntry {
+                source: "epoch".into(),
+                target: "kỷ nguyên".into(),
+            }],
+        )
+        .unwrap();
+    let updated = service
+        .update_glossary(
+            &created.id,
+            "AI & Học máy".into(),
+            "Kỹ thuật phần mềm".into(),
+            vec![
+                GlossaryEntry {
+                    source: "epoch".into(),
+                    target: "kỷ nguyên".into(),
+                },
+                GlossaryEntry {
+                    source: "EPOCH".into(),
+                    target: "vòng huấn luyện".into(),
+                },
+                GlossaryEntry {
+                    source: "overfitting".into(),
+                    target: "quá khớp".into(),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(updated.name, "AI & Học máy");
+    assert_eq!(updated.entries.len(), 2);
+    assert_eq!(updated.entries[0].target, "vòng huấn luyện");
+    drop(service);
+
+    let reopened = Localizer::open(root.clone(), Box::new(FakeMedia), Box::new(MockColab)).unwrap();
+    let listed = reopened.list_glossaries().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed
+        .iter()
+        .any(|g| g.id == created.id && g.name == "AI & Học máy"));
+
+    // Delete demo glossary and verify seed_demo does not resurrect it while jobs exist.
+    reopened.delete_glossary("glossary-demo-orbits").unwrap();
+    reopened.seed_demo().unwrap();
+    let after = reopened.list_glossaries().unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, created.id);
+    assert!(reopened.delete_glossary("missing-id").is_err());
+}

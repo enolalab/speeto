@@ -65,3 +65,53 @@ pub fn interpolate(template: &str, values: &[&dyn std::fmt::Display]) -> String 
     result.push_str(remaining);
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn messages_catalog_has_nine_non_empty_columns_and_no_duplicates() {
+        let raw = include_str!("../locales/messages.txt");
+        let mut seen = HashSet::new();
+        for (line_no, line) in raw.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('|').collect();
+            assert_eq!(
+                cols.len(),
+                9,
+                "line {} ({:?}) expected 9 columns, got {}",
+                line_no + 1,
+                cols[0],
+                cols.len()
+            );
+            for (col_idx, col) in cols.iter().enumerate() {
+                assert!(
+                    !col.trim().is_empty(),
+                    "line {} col {} ({:?}) is empty",
+                    line_no + 1,
+                    col_idx,
+                    cols[0]
+                );
+            }
+            assert!(
+                seen.insert(cols[0]),
+                "duplicate key at line {}: {:?}",
+                line_no + 1,
+                cols[0]
+            );
+        }
+
+        // Spot-check newly added dubbing, MP4 export, and glossary keys.
+        assert_eq!(text(Language::En, "Dải đen"), "Black bar");
+        assert_eq!(text(Language::En, "Xuất video MP4"), "Export MP4 video");
+        assert_eq!(text(Language::Jp, "＋  Tạo bộ từ điển"), "＋  用語集を作成");
+        assert_eq!(
+            text(Language::Cn, "Đã áp dụng bộ từ điển “{0}” ({1} thuật ngữ)."),
+            "已应用术语表“{0}”（{1} 条术语）。"
+        );
+    }
+}

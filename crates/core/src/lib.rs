@@ -129,12 +129,20 @@ impl Localizer {
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;",
         )?;
-        let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let mut version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
             let tx = db.transaction()?;
             tx.execute_batch(include_str!("../migrations/001.sql"))?;
             tx.commit()?;
-        } else if version != 1 {
+            version = 1;
+        }
+        if version == 1 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!("../migrations/002.sql"))?;
+            tx.commit()?;
+            version = 2;
+        }
+        if version != 2 {
             return Err(Error::Unavailable("Phiên bản dữ liệu không tương thích."));
         }
         let service = Self {
@@ -183,6 +191,23 @@ impl Localizer {
             "INSERT INTO jobs VALUES (?1, ?2, ?3)",
             params![record.job.id, source, serde_json::to_string(&record)?],
         )?;
+        let no_glossaries: bool =
+            db.query_row("SELECT NOT EXISTS (SELECT 1 FROM glossaries)", [], |row| {
+                row.get(0)
+            })?;
+        if no_glossaries {
+            let entries = parse_glossary_entries(&demo::project().settings.glossary);
+            db.execute(
+                "INSERT INTO glossaries (id, name, domain, entries, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    "glossary-demo-orbits",
+                    "Cơ học quỹ đạo (Mẫu)",
+                    "Vật lý thiên văn",
+                    serde_json::to_string(&entries)?,
+                    now() as i64,
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -428,7 +453,7 @@ impl Localizer {
                 "Luồng chỉ chạy local chưa khả dụng cho profile hoặc dữ liệu hạn chế.",
             ));
         }
-        if batch.glossary.chars().count() > 4000
+        if batch.glossary.chars().count() > MAX_GLOSSARY_CHARS
             || !(1..=180).contains(&batch.max_minutes)
             || !(0.0..=100.0).contains(&batch.max_cu)
         {
@@ -559,7 +584,7 @@ impl Localizer {
             || settings.title.chars().count() > 120
             || settings.domain.chars().count() > 100
             || settings.audience.chars().count() > 100
-            || settings.glossary.chars().count() > 4000
+            || settings.glossary.chars().count() > MAX_GLOSSARY_CHARS
             || !(1..=180).contains(&settings.max_minutes)
             || !(0.0..=100.0).contains(&settings.max_cu)
         {
@@ -1424,6 +1449,132 @@ impl Localizer {
                 error.error.into()
             }
         })?;
+        Ok(())
+    }
+
+    fn validate_glossary(
+        name: &str,
+        domain: &str,
+        entries: Vec<GlossaryEntry>,
+    ) -> Result<(String, String, Vec<GlossaryEntry>)> {
+        let name = name.trim().to_string();
+        let domain = domain.trim().to_string();
+        if name.is_empty() || name.chars().count() > 100 || domain.chars().count() > 100 {
+            return Err(Error::Invalid(
+                "Tên bộ từ điển không hợp lệ (1–100 ký tự).".into(),
+            ));
+        }
+        if entries.iter().any(|entry| {
+            entry.source.trim().chars().count() > 200 || entry.target.trim().chars().count() > 200
+        }) {
+            return Err(Error::Invalid(
+                "Thuật ngữ hoặc bản dịch không hợp lệ.".into(),
+            ));
+        }
+        let normalized = normalize_glossary_entries(entries);
+        if format_glossary_entries(&normalized).chars().count() > MAX_GLOSSARY_CHARS {
+            return Err(Error::Invalid(
+                "Bộ từ điển vượt quá giới hạn ký tự cho phép.".into(),
+            ));
+        }
+        Ok((name, domain, normalized))
+    }
+
+    pub fn list_glossaries(&self) -> Result<Vec<Glossary>> {
+        let db = self.connection()?;
+        let mut stmt = db.prepare(
+            "SELECT id, name, domain, entries, updated_at FROM glossaries ORDER BY updated_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (id, name, domain, raw_entries, updated_at) = row?;
+            let entries: Vec<GlossaryEntry> = serde_json::from_str(&raw_entries)?;
+            result.push(Glossary {
+                id,
+                name,
+                domain,
+                entries,
+                updated_at: updated_at.max(0) as u64,
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn create_glossary(
+        &self,
+        name: String,
+        domain: String,
+        entries: Vec<GlossaryEntry>,
+    ) -> Result<Glossary> {
+        let (name, domain, entries) = Self::validate_glossary(&name, &domain, entries)?;
+        let glossary = Glossary {
+            id: format!("gls-{}", uuid::Uuid::new_v4().simple()),
+            name,
+            domain,
+            entries,
+            updated_at: now(),
+        };
+        let db = self.connection()?;
+        db.execute(
+            "INSERT INTO glossaries (id, name, domain, entries, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                glossary.id,
+                glossary.name,
+                glossary.domain,
+                serde_json::to_string(&glossary.entries)?,
+                glossary.updated_at as i64,
+            ],
+        )?;
+        Ok(glossary)
+    }
+
+    pub fn update_glossary(
+        &self,
+        id: &str,
+        name: String,
+        domain: String,
+        entries: Vec<GlossaryEntry>,
+    ) -> Result<Glossary> {
+        let (name, domain, entries) = Self::validate_glossary(&name, &domain, entries)?;
+        let updated_at = now();
+        let db = self.connection()?;
+        let changed = db.execute(
+            "UPDATE glossaries SET name = ?2, domain = ?3, entries = ?4, updated_at = ?5 WHERE id = ?1",
+            params![
+                id,
+                name,
+                domain,
+                serde_json::to_string(&entries)?,
+                updated_at as i64,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(Error::Invalid("Không tìm thấy bộ từ điển.".into()));
+        }
+        Ok(Glossary {
+            id: id.to_string(),
+            name,
+            domain,
+            entries,
+            updated_at,
+        })
+    }
+
+    pub fn delete_glossary(&self, id: &str) -> Result<()> {
+        let db = self.connection()?;
+        let changed = db.execute("DELETE FROM glossaries WHERE id = ?1", [id])?;
+        if changed == 0 {
+            return Err(Error::Invalid("Không tìm thấy bộ từ điển.".into()));
+        }
         Ok(())
     }
 
