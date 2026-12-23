@@ -4,6 +4,7 @@
 )]
 
 mod i18n;
+mod icons;
 mod playback;
 mod state;
 mod view;

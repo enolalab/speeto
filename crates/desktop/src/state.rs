@@ -47,6 +47,15 @@ pub enum Page {
     Detail,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectFilter {
+    #[default]
+    All,
+    NeedsReview,
+    Active,
+    Completed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layer {
     Source,
@@ -310,6 +319,7 @@ pub enum Message {
     Go(Page),
     Open(String),
     Search(String),
+    ProjectFilter(ProjectFilter),
     ReviewSearch(String),
     Menu,
     Window(window::Id, Size),
@@ -433,6 +443,7 @@ pub enum Message {
     OpenOnboarding,
     DismissOnboarding(bool),
     OnboardingGoSettings,
+    OnboardingOpenSample,
     DriveEnabled(bool),
     DriveFolderInput(String),
     SaveDriveFolder,
@@ -453,6 +464,7 @@ pub struct App {
     pub page: Page,
     pub selected: Option<String>,
     pub search: String,
+    pub project_filter: ProjectFilter,
     pub review_search: String,
     pub draft: Option<Draft>,
     pub layer: Layer,
@@ -650,6 +662,7 @@ impl App {
                 tools_busy: None,
                 hf_token_input: String::new(),
                 drive_folder_input,
+                project_filter: ProjectFilter::default(),
             },
             task,
         )
@@ -1042,6 +1055,7 @@ impl App {
             }
             Message::Open(_) => {}
             Message::Search(text) => self.search = text,
+            Message::ProjectFilter(filter) => self.project_filter = filter,
             Message::ReviewSearch(text) => self.review_search = text,
             Message::Menu => self.nav_open = !self.nav_open,
             Message::Window(id, size) => {
@@ -2645,6 +2659,19 @@ impl App {
                 self.modal = None;
                 return self.update(Message::Go(Page::Settings));
             }
+            Message::OnboardingOpenSample => {
+                self.modal = None;
+                self.notice = None;
+                if let Some(id) = self
+                    .jobs
+                    .iter()
+                    .find(|j| is_sample(j))
+                    .map(|j| j.id.clone())
+                {
+                    return self.update(Message::Open(id));
+                }
+                return self.update(Message::Go(Page::Projects));
+            }
             Message::DriveEnabled(enabled) => {
                 self.save_prefs(Prefs {
                     drive_enabled: enabled,
@@ -2860,6 +2887,7 @@ mod tests {
             tools_busy: None,
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
+            project_filter: ProjectFilter::default(),
         };
 
         let _ = app.update(Message::Start);
@@ -2972,6 +3000,7 @@ mod tests {
             tools_busy: None,
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
+            project_filter: ProjectFilter::default(),
         };
 
         let _ = app.update(Message::ApplyGlossaryToDraft("gls-1".into()));
@@ -3059,6 +3088,7 @@ mod tests {
             tools_busy: None,
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
+            project_filter: ProjectFilter::default(),
         };
 
         let _ = app.update(Message::DefaultColabGpu(ColabGpuOrder::T4ThenL4));
@@ -3144,6 +3174,7 @@ mod tests {
             tools_busy: None,
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
+            project_filter: ProjectFilter::default(),
         };
 
         let missing_health = Health {
@@ -3192,5 +3223,9 @@ mod tests {
         let _ = app.update(Message::OnboardingGoSettings);
         assert!(app.modal.is_none());
         assert_eq!(app.page, Page::Settings);
+
+        assert_eq!(app.project_filter, ProjectFilter::All);
+        let _ = app.update(Message::ProjectFilter(ProjectFilter::NeedsReview));
+        assert_eq!(app.project_filter, ProjectFilter::NeedsReview);
     }
 }
