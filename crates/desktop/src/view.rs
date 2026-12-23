@@ -1561,94 +1561,80 @@ fn settings(app: &App) -> Ui<'_> {
         + usize::from(live && !colab_installed)
         + usize::from(live && colab_installed && !colab_authed);
 
-    let header_subtitle = if required_missing_count == 0 {
-        app.tr("Đầy đủ công cụ bắt buộc. Bạn có thể chỉnh model, GPU hoặc ngôn ngữ bất cứ lúc nào.")
+    // Header Row with inline status pill
+    let title_pill = if required_missing_count > 0 {
+        pill_icon(
+            Icon::Warning,
+            app.tr_args("Còn {0} bước", &[&required_missing_count]),
+            AMBER,
+            DARK_AMBER,
+        )
     } else {
-        app.tr("Kiểm tra công cụ bắt buộc, chọn model dịch và cấu hình tăng tốc tùy chọn.")
+        pill_icon(
+            Icon::CheckCircle,
+            app.tr("Tất cả sẵn sàng"),
+            ACCENT,
+            DARK_GREEN,
+        )
     };
-
-    let mut page = column![row![
-        heading(app.tr("Cài đặt"), header_subtitle),
+    let header_row = row![
+        row![bold(app.tr("Cài đặt"), 24, TEXT), title_pill]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
         Space::with_width(Fill),
-        row![
-            command(
-                app.tr("Thiết lập nhanh"),
-                idle.then_some(Message::OpenOnboarding),
-                Button::Secondary
-            ),
-            command_icon(
-                Icon::Refresh,
-                app.tr("Kiểm tra lại"),
-                idle.then_some(Message::Health),
-                Button::Secondary
-            ),
-        ]
-        .spacing(8)
+        command(
+            app.tr("Thiết lập nhanh"),
+            idle.then_some(Message::OpenOnboarding),
+            Button::Secondary,
+        ),
+        command_icon(
+            Icon::Refresh,
+            app.tr("Kiểm tra lại"),
+            idle.then_some(Message::Health),
+            Button::Secondary,
+        ),
     ]
-    .align_y(alignment::Vertical::Center)]
-    .spacing(20);
+    .spacing(8)
+    .align_y(alignment::Vertical::Center);
+
+    let mut page = column![header_row].spacing(14).max_width(1040);
 
     if let Some(busy_msg) = &app.tools_busy {
-        page = page.push(container(notice(app.tr(busy_msg), false)).max_width(1040));
+        page = page.push(notice(app.tr(busy_msg), false));
     }
 
-    // Top Readiness Summary Banner
+    // Compact 1-line Readiness Banner
     let banner: Ui<'_> = if required_missing_count > 0 {
-        let step_desc = match missing_step {
-            MissingStep::Ffmpeg => {
-                app.tr("Tải FFmpeg / FFprobe ở mục Bắt buộc để dịch bên dưới để tách âm thanh và ghép phụ đề.")
-            }
-            MissingStep::ColabInstall => {
-                app.tr("Cài đặt Google Colab CLI bên dưới để bật GPU thật, hoặc chuyển sang Mô phỏng (0 CU).")
-            }
-            _ => {
-                app.tr("Đăng nhập Google Colab bên dưới để chạy GPU thật, hoặc chuyển sang Mô phỏng (0 CU).")
-            }
-        };
-        let badge_text = if missing_step == MissingStep::ColabLogin {
-            app.tr("Cần đăng nhập")
-        } else {
-            app.tr("Cần thiết lập")
+        let banner_text = match missing_step {
+            MissingStep::Ffmpeg => app.tr_args(
+                "Còn {0} bước bắt buộc trước khi dịch thật: tải FFmpeg / FFprobe bên dưới.",
+                &[&required_missing_count],
+            ),
+            MissingStep::ColabInstall => app.tr_args(
+                "Còn {0} bước bắt buộc trước khi dịch thật: cài đặt Google Colab CLI bên dưới.",
+                &[&required_missing_count],
+            ),
+            _ => app.tr_args(
+                "Còn {0} bước bắt buộc trước khi dịch thật: đăng nhập Google Colab bên dưới.",
+                &[&required_missing_count],
+            ),
         };
         container(
             row![
-                container(icon(Icon::PendingActions, 22.0, AMBER))
-                    .width(42)
-                    .height(42)
-                    .center_x(42)
-                    .center_y(42)
-                    .style(|_| painted(DARK_AMBER, AMBER.scale_alpha(0.32), 10.0)),
-                column![
-                    row![
-                        bold(
-                            app.tr_args(
-                                "Còn {0} bước bắt buộc trước khi dịch thật",
-                                &[&required_missing_count]
-                            ),
-                            15,
-                            TEXT,
-                        ),
-                        pill_icon(Icon::Warning, badge_text, AMBER, DARK_AMBER),
-                    ]
-                    .spacing(10)
-                    .align_y(alignment::Vertical::Center),
-                    label(step_desc, 12, MUTED),
-                ]
-                .spacing(4)
-                .width(Fill),
+                icon(Icon::PendingActions, 18.0, AMBER),
+                label(banner_text, 12, TEXT).width(Fill),
             ]
-            .spacing(14)
+            .spacing(10)
             .align_y(alignment::Vertical::Center),
         )
         .width(Fill)
-        .max_width(1040)
-        .padding(18)
-        .style(|_| painted(PANEL, AMBER.scale_alpha(0.38), 12.0))
+        .padding([12, 16])
+        .style(|_| painted(PANEL, AMBER.scale_alpha(0.38), 10.0))
         .into()
     } else {
         let cu_summary = colab_status
             .and_then(|c| c.balance_cu.as_deref())
-            .map(|b| format!(" · {b}"))
+            .map(|b| format!(" ({b})"))
             .unwrap_or_default();
         let mode_text = if live {
             format!("Colab GPU{cu_summary}")
@@ -1664,54 +1650,34 @@ fn settings(app: &App) -> Ui<'_> {
         };
         container(
             row![
-                container(icon(Icon::Verified, 22.0, ACCENT))
-                    .width(42)
-                    .height(42)
-                    .center_x(42)
-                    .center_y(42)
-                    .style(|_| painted(DARK_GREEN, ACCENT.scale_alpha(0.32), 10.0)),
-                column![
-                    row![
-                        bold(app.tr("Sẵn sàng dịch"), 15, TEXT),
-                        pill_icon(
-                            Icon::CheckCircle,
-                            app.tr("Tất cả sẵn sàng"),
-                            ACCENT,
-                            DARK_GREEN
-                        ),
-                    ]
-                    .spacing(10)
-                    .align_y(alignment::Vertical::Center),
-                    label(
-                        app.tr_args(
-                            "Chế độ: {0} · Model: {1} · {2}",
-                            &[&mode_text, &selected_model_slug, &cache_summary],
-                        ),
-                        12,
-                        MUTED,
+                icon(Icon::Verified, 18.0, ACCENT),
+                label(
+                    app.tr_args(
+                        "Sẵn sàng dịch: {0} · {1} · {2}",
+                        &[&mode_text, &selected_model_slug, &cache_summary],
                     ),
-                ]
-                .spacing(4)
+                    12,
+                    TEXT,
+                )
                 .width(Fill),
             ]
-            .spacing(14)
+            .spacing(10)
             .align_y(alignment::Vertical::Center),
         )
         .width(Fill)
-        .max_width(1040)
-        .padding(18)
-        .style(|_| painted(PANEL, ACCENT.scale_alpha(0.35), 12.0))
+        .padding([12, 16])
+        .style(|_| painted(PANEL, ACCENT.scale_alpha(0.34), 10.0))
         .into()
     };
     page = page.push(banner);
 
-    // Section 1: Required to translate
+    // LEFT COLUMN (7/12): Required to translate + Optional speedups
     let sim_card = button(
         column![
             row![
                 bold(
                     app.tr("Mô phỏng · 0 CU"),
-                    13,
+                    12,
                     if !live { ACCENT } else { TEXT }
                 )
                 .width(Fill),
@@ -1721,23 +1687,17 @@ fn settings(app: &App) -> Ui<'_> {
                     } else {
                         Icon::RadioUnchecked
                     },
-                    16.0,
+                    15.0,
                     if !live { ACCENT } else { SUBTLE },
                 ),
             ]
             .align_y(alignment::Vertical::Center),
-            label(
-                app.tr(
-                    "Khám phá luồng làm việc, QA và xuất file bằng bài giảng mẫu không cần GPU."
-                ),
-                11,
-                MUTED,
-            ),
+            label(app.tr("Dùng thử với bài giảng mẫu."), 11, MUTED),
         ]
-        .spacing(6),
+        .spacing(4),
     )
     .width(Fill)
-    .padding(14)
+    .padding(12)
     .on_press_maybe((!app.busy).then_some(Message::SetLiveProvider(false)))
     .style(move |_: &Theme, status| button::Style {
         background: Some(
@@ -1756,7 +1716,7 @@ fn settings(app: &App) -> Ui<'_> {
             } else {
                 LINE_STRONG
             },
-            10.0,
+            9.0,
         ),
         text_color: TEXT,
         ..Default::default()
@@ -1767,7 +1727,7 @@ fn settings(app: &App) -> Ui<'_> {
             row![
                 bold(
                     app.tr("Colab · GPU thật"),
-                    13,
+                    12,
                     if live { ACCENT } else { TEXT }
                 )
                 .width(Fill),
@@ -1777,21 +1737,17 @@ fn settings(app: &App) -> Ui<'_> {
                     } else {
                         Icon::RadioUnchecked
                     },
-                    16.0,
+                    15.0,
                     if live { ACCENT } else { SUBTLE },
                 ),
             ]
             .align_y(alignment::Vertical::Center),
-            label(
-                app.tr("Chạy Whisper và Gemma 4 trên GPU Google Colab của bạn."),
-                11,
-                MUTED,
-            ),
+            label(app.tr("Whisper + Gemma 4 trên GPU Colab."), 11, MUTED),
         ]
-        .spacing(6),
+        .spacing(4),
     )
     .width(Fill)
-    .padding(14)
+    .padding(12)
     .on_press_maybe((!app.busy && colab_cli).then_some(Message::SetLiveProvider(true)))
     .style(move |_: &Theme, status| button::Style {
         background: Some(
@@ -1810,15 +1766,16 @@ fn settings(app: &App) -> Ui<'_> {
             } else {
                 LINE_STRONG
             },
-            10.0,
+            9.0,
         ),
         text_color: TEXT,
         ..Default::default()
     });
 
-    let ffmpeg_ver_label = match tools.and_then(|t| t.ffmpeg_version.as_deref()) {
-        Some(ver) if ffmpeg_ready => mono(format!("v{ver}"), 11, MUTED),
-        _ => mono(if ffmpeg_ready { "local" } else { "missing" }, 11, SUBTLE),
+    let ffmpeg_meta = match tools.and_then(|t| t.ffmpeg_version.as_deref()) {
+        Some(ver) if ffmpeg_ready => format!("v{ver} · Local"),
+        _ if ffmpeg_ready => "Local".to_string(),
+        _ => app.tr("Chưa cài đặt").to_string(),
     };
     let ffmpeg_row = row![
         column![
@@ -1841,18 +1798,9 @@ fn settings(app: &App) -> Ui<'_> {
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
-            row![
-                label(
-                    app.tr("Tách âm thanh và ghép phụ đề ngay trên máy."),
-                    12,
-                    MUTED,
-                ),
-                ffmpeg_ver_label,
-            ]
-            .spacing(8)
-            .align_y(alignment::Vertical::Center),
+            mono(ffmpeg_meta, 11, MUTED),
         ]
-        .spacing(4)
+        .spacing(3)
         .width(Fill),
         command_icon(
             Icon::Download,
@@ -1869,7 +1817,7 @@ fn settings(app: &App) -> Ui<'_> {
             },
         ),
     ]
-    .spacing(12)
+    .spacing(10)
     .align_y(alignment::Vertical::Center);
 
     let (colab_pill_icon, colab_pill_text, colab_pill_fg, colab_pill_bg) = if !colab_installed {
@@ -1900,40 +1848,22 @@ fn settings(app: &App) -> Ui<'_> {
     let colab_detail: Ui<'_> = if let Some(c) = colab_status {
         if c.installed && c.authenticated {
             let email = c.email.as_deref().unwrap_or("");
-            let mut line = row![label(
-                app.tr_args("Đã đăng nhập · {0}", &[&email]),
-                12,
-                MUTED
-            )]
-            .spacing(8)
-            .align_y(alignment::Vertical::Center);
+            let mut line = row![label(email, 11, MUTED)]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center);
             if let Some(balance) = &c.balance_cu {
                 line = line.push(mono(format!("· {balance}"), 11, ACCENT));
             }
-            if let Some(rate) = &c.usage_rate {
-                line = line.push(mono(format!("({rate})"), 11, SUBTLE));
-            }
             line.into()
         } else if c.installed {
-            label(
-                app.tr("Đã cài đặt. Đăng nhập Google để Speeto khởi chạy phiên GPU L4 hoặc T4."),
-                12,
-                MUTED,
-            )
-            .into()
+            label(app.tr("Kết nối Google để bật GPU L4 hoặc T4."), 11, MUTED).into()
         } else {
-            label(
-                app.tr("Cài đặt Google Colab CLI tự động (dùng uv hoặc Python 3, không cần sudo)."),
-                12,
-                MUTED,
-            )
-            .into()
+            label(app.tr("Cài đặt tự động, không cần sudo."), 11, MUTED).into()
         }
     } else {
-        label(app.tr("Đang kiểm tra trạng thái…"), 12, MUTED).into()
+        label(app.tr("Đang kiểm tra trạng thái…"), 11, MUTED).into()
     };
-
-    let mut colab_actions = row![].spacing(8).align_y(alignment::Vertical::Center);
+    let mut colab_actions = row![].spacing(6).align_y(alignment::Vertical::Center);
     if !colab_installed {
         colab_actions = colab_actions.push(command_icon(
             Icon::Download,
@@ -1949,7 +1879,7 @@ fn settings(app: &App) -> Ui<'_> {
         colab_actions = colab_actions.push(command_icon(
             Icon::Login,
             if colab_authed {
-                app.tr("Đổi tài khoản Google")
+                app.tr("Đổi tài khoản")
             } else {
                 app.tr("Đăng nhập Google")
             },
@@ -1962,7 +1892,7 @@ fn settings(app: &App) -> Ui<'_> {
         ));
         if colab_status.is_some_and(|c| c.update_available.is_some()) {
             colab_actions = colab_actions.push(command(
-                app.tr("Cập nhật Colab CLI"),
+                app.tr("Cập nhật"),
                 idle.then_some(Message::InstallColab),
                 Button::Secondary,
             ));
@@ -1978,25 +1908,33 @@ fn settings(app: &App) -> Ui<'_> {
     }
 
     let mut required_col = column![
-        title(
-            app.tr("Bắt buộc để dịch"),
-            app.tr("Các công cụ cốt lõi cần có trước khi chạy dịch bài giảng thật.")
-        ),
-        row![sim_card, live_card].spacing(12),
+        row![
+            bold(app.tr("Bắt buộc để dịch"), 15, TEXT).width(Fill),
+            label(
+                if colab_status.is_some_and(|c| !c.sessions.is_empty()) {
+                    app.tr("Runtime & GPU đang chạy")
+                } else {
+                    app.tr("Runtime & công cụ lõi")
+                },
+                11,
+                SUBTLE,
+            ),
+        ]
+        .align_y(alignment::Vertical::Center),
+        row![sim_card, live_card].spacing(10),
         horizontal_rule(1),
         ffmpeg_row,
         horizontal_rule(1),
-        column![row![
+        row![
             column![colab_title_row, colab_detail]
-                .spacing(4)
+                .spacing(3)
                 .width(Fill),
             colab_actions,
         ]
-        .spacing(12)
-        .align_y(alignment::Vertical::Center),]
-        .spacing(8),
+        .spacing(10)
+        .align_y(alignment::Vertical::Center),
     ]
-    .spacing(14);
+    .spacing(12);
 
     if let Some(c) = colab_status.filter(|c| !c.sessions.is_empty()) {
         for sess in &c.sessions {
@@ -2008,220 +1946,78 @@ fn settings(app: &App) -> Ui<'_> {
             required_col = required_col.push(
                 container(
                     row![
-                        icon(Icon::Memory, 16.0, ACCENT),
+                        icon(Icon::Memory, 15.0, ACCENT),
                         bold(app.tr("GPU đang hoạt động"), 12, TEXT),
                         mono(format!("[{}] {}", sess.name, meta), 11, MUTED).width(Fill),
                         command_icon(
                             Icon::StopCircle,
-                            app.tr("Tắt phiên"),
+                            app.tr("Tắt GPU"),
                             (idle && !sess.orphaned)
                                 .then_some(Message::StopColabSession(sess.name.clone())),
                             Button::Danger,
                         ),
                     ]
-                    .spacing(10)
+                    .spacing(8)
                     .align_y(alignment::Vertical::Center),
                 )
                 .width(Fill)
-                .padding([10, 14])
-                .style(|_| painted(ELEVATED, LINE_STRONG, 9.0)),
+                .padding([9, 12])
+                .style(|_| painted(ELEVATED, LINE_STRONG, 8.0)),
             );
         }
     }
-    page = page.push(card(required_col).padding(20).max_width(1040));
 
-    // Section 2: Model & GPU choices
-    let cache_strip: Ui<'_> = if selected_model_cached {
-        container(
-            row![
-                icon(Icon::CloudDone, 18.0, ACCENT),
-                label(
-                    app.tr_args(
-                        "{0} đã được cache trên Google Drive — khởi động nhanh hơn mỗi phiên Colab.",
-                        &[&selected_model_slug]
-                    ),
-                    12,
-                    TEXT,
-                )
-                .width(Fill),
-                pill_icon(
-                    Icon::CheckCircle,
-                    app.tr("Đã cache trên Drive"),
-                    ACCENT,
-                    DARK_GREEN,
-                ),
-            ]
-            .spacing(10)
-            .align_y(alignment::Vertical::Center),
-        )
-        .width(Fill)
-        .padding([10, 14])
-        .style(|_| painted(ELEVATED, ACCENT.scale_alpha(0.28), 9.0))
-        .into()
-    } else {
-        let msg = if drive_connected {
-            app.tr_args(
-                "{0} chưa được cache trên Google Drive — lần chạy đầu sẽ tự tải.",
-                &[&selected_model_slug],
-            )
-        } else {
-            app.tr("Tùy chọn: kết nối Google Drive bên dưới để cache model và rút ngắn thời gian khởi động.")
-                .to_string()
-        };
-        container(
-            row![
-                icon(
-                    Icon::CloudOff,
-                    18.0,
-                    if drive_connected { AMBER } else { SUBTLE }
-                ),
-                label(msg, 12, MUTED).width(Fill),
-                pill(
-                    if drive_connected {
-                        app.tr("Chưa cache")
-                    } else {
-                        app.tr("Tùy chọn")
-                    },
-                    if drive_connected { AMBER } else { INFO },
-                    if drive_connected {
-                        DARK_AMBER
-                    } else {
-                        DARK_INFO
-                    },
-                ),
-            ]
-            .spacing(10)
-            .align_y(alignment::Vertical::Center),
-        )
-        .width(Fill)
-        .padding([10, 14])
-        .style(|_| painted(ELEVATED, LINE, 9.0))
-        .into()
-    };
-
-    let model_section = column![
-        title(
-            app.tr("Lựa chọn Model & GPU"),
-            app.tr("Chọn model dịch mặc định và thứ tự dự phòng GPU cho bài giảng mới.")
-        ),
-        horizontal_rule(1),
-        row![
-            column![
-                field(
-                    app.tr("Model AI mặc định"),
-                    dropdown(
-                        LlmModelPreset::ALL,
-                        Some(app.prefs.llm_model),
-                        Message::DefaultLlmModel,
-                    )
-                ),
-                label(
-                    app.tr("Khuyên dùng cho bài giảng kỹ thuật và thuật ngữ học thuật EN → VI."),
-                    11,
-                    SUBTLE,
-                ),
-            ]
-            .spacing(5)
-            .width(Fill),
-            column![
-                field(
-                    app.tr("Thứ tự ưu tiên GPU"),
-                    dropdown(
-                        ColabGpuOrder::ALL,
-                        Some(app.prefs.colab_gpu),
-                        Message::DefaultColabGpu,
-                    )
-                ),
-                label(
-                    app.tr("Tự chuyển sang GPU dự phòng nếu GPU ưu tiên đang hết chỗ."),
-                    11,
-                    SUBTLE,
-                ),
-            ]
-            .spacing(5)
-            .width(Fill),
-        ]
-        .spacing(16),
-        cache_strip,
-    ]
-    .spacing(14);
-    page = page.push(card(model_section).padding(20).max_width(1040));
-
-    // Section 3: Optional speedups & on-demand tools
+    // Left Card 2: Optional speedups
     let drive_pill = if drive_cache_ready {
         pill_icon(Icon::CheckCircle, app.tr("Đủ cache"), ACCENT, DARK_GREEN)
     } else if drive_connected {
         pill_icon(Icon::CheckCircle, app.tr("Đã kết nối"), ACCENT, DARK_GREEN)
     } else {
-        pill_icon(Icon::Bolt, app.tr("Tùy chọn tăng tốc"), INFO, DARK_INFO)
+        pill_icon(Icon::Bolt, app.tr("Tăng tốc khởi động"), INFO, DARK_INFO)
     };
-
-    let mut drive_block = column![
-        row![
-            column![
-                row![bold(app.tr("Google Drive Model Cache"), 13, TEXT), drive_pill]
-                    .spacing(8)
-                    .align_y(alignment::Vertical::Center),
-                label(
-                    app.tr("Tự động đồng bộ model, wheels và checkpoint qua rclone (không cần drivemount thủ công)."),
-                    12,
-                    MUTED,
-                ),
-            ]
-            .spacing(4)
-            .width(Fill),
-        ]
-        .spacing(10),
+    let mut drive_block = column![row![column![
+        row![bold(app.tr("Google Drive Cache"), 13, TEXT), drive_pill]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        label(
+            if drive_connected {
+                if let Some(d) = drive.filter(|d| !d.cached_models.is_empty()) {
+                    app.tr_args("Model đã cache: {0}", &[&d.cached_models.join(", ")])
+                } else {
+                    app.tr("Chưa có model cache trên Drive").to_string()
+                }
+            } else {
+                app.tr("Tiết kiệm thời gian tải model mỗi lần mở Colab.")
+                    .to_string()
+            },
+            11,
+            MUTED,
+        ),
     ]
-    .spacing(10);
-
-    if let Some(d) = drive {
-        if d.connected {
-            let mut stats = row![].spacing(14).align_y(alignment::Vertical::Center);
-            if let Some(ver) = &d.rclone_version {
-                stats = stats.push(mono(format!("rclone v{ver}"), 11, SUBTLE));
-            }
-            if let (Some(total), Some(used), Some(free)) =
-                (d.total_bytes, d.used_bytes, d.free_bytes)
-            {
-                let total_s = localizer_core::tools::format_bytes(total);
-                let used_s = localizer_core::tools::format_bytes(used);
-                let free_s = localizer_core::tools::format_bytes(free);
-                stats = stats.push(mono(
-                    app.tr_args(
-                        "Dung lượng: {0} / {1} (trống {2})",
-                        &[&used_s, &total_s, &free_s],
-                    ),
-                    11,
-                    TEXT,
-                ));
-            }
-            drive_block = drive_block.push(stats);
-            let models_text = if d.cached_models.is_empty() {
-                app.tr("Chưa có model cache trên Drive").to_string()
-            } else {
-                app.tr_args("Model đã cache: {0}", &[&d.cached_models.join(", ")])
-            };
-            let wheels_text = if d.has_wheels {
-                app.tr("Wheels: Sẵn sàng")
-            } else {
-                app.tr("Wheels: Chưa có")
-            };
-            drive_block = drive_block.push(
-                row![
-                    label(models_text, 11, MUTED).width(Fill),
-                    label(wheels_text, 11, if d.has_wheels { ACCENT } else { MUTED }),
-                ]
-                .spacing(12),
-            );
+    .spacing(3)
+    .width(Fill),],]
+    .spacing(8);
+    if let Some(d) = drive.filter(|d| d.connected) {
+        if let (Some(total), Some(used), Some(free)) = (d.total_bytes, d.used_bytes, d.free_bytes) {
+            let total_s = localizer_core::tools::format_bytes(total);
+            let used_s = localizer_core::tools::format_bytes(used);
+            let free_s = localizer_core::tools::format_bytes(free);
+            drive_block = drive_block.push(mono(
+                app.tr_args(
+                    "Dung lượng: {0} / {1} (trống {2})",
+                    &[&used_s, &total_s, &free_s],
+                ),
+                11,
+                SUBTLE,
+            ));
         }
     }
-
     let mut drive_toggle = checkbox(
         app.tr("Dùng Google Drive làm bộ nhớ đệm khi chạy Colab (model, wheels, checkpoint)"),
         app.prefs.drive_enabled,
     )
-    .size(16)
+    .size(15)
+    .text_size(12)
     .text_shaping(text::Shaping::Advanced);
     if drive_connected && idle {
         drive_toggle = drive_toggle.on_toggle(Message::DriveEnabled);
@@ -2229,22 +2025,19 @@ fn settings(app: &App) -> Ui<'_> {
     drive_block = drive_block.push(drive_toggle);
     drive_block = drive_block.push(
         row![
-            field(
-                app.tr("Thư mục gốc trên Drive"),
-                input("Speeto", &app.drive_folder_input, Message::DriveFolderInput)
-                    .on_submit(Message::SaveDriveFolder)
-            ),
+            input("Speeto", &app.drive_folder_input, Message::DriveFolderInput)
+                .on_submit(Message::SaveDriveFolder)
+                .width(Fill),
             command(
                 app.tr("Lưu thư mục"),
                 idle.then_some(Message::SaveDriveFolder),
                 Button::Secondary,
             ),
         ]
-        .spacing(10)
-        .align_y(alignment::Vertical::Bottom),
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
     );
-
-    let mut drive_actions = row![].spacing(8).align_y(alignment::Vertical::Center);
+    let mut drive_actions = row![].spacing(6).align_y(alignment::Vertical::Center);
     if !rclone_installed {
         drive_actions = drive_actions.push(command_icon(
             Icon::Download,
@@ -2263,7 +2056,7 @@ fn settings(app: &App) -> Ui<'_> {
         drive_actions = drive_actions
             .push(command(
                 if drive_cache_ready {
-                    app.tr("Kiểm tra / nạp bổ sung cache")
+                    app.tr("Đồng bộ lại")
                 } else {
                     app.tr("Nạp model còn thiếu lên Drive")
                 },
@@ -2294,22 +2087,16 @@ fn settings(app: &App) -> Ui<'_> {
             None => app.tr_args("Đã lưu ({0})", &[&masked]),
         };
         pill_icon(Icon::CheckCircle, label_txt, ACCENT, DARK_GREEN)
-    } else if drive_cache_ready {
-        pill(
-            app.tr("Không bắt buộc (model đã có trên Drive)"),
-            INFO,
-            DARK_INFO,
-        )
     } else {
         pill(app.tr("Tùy chọn"), INFO, DARK_INFO)
     };
     let mut hf_actions = row![command_icon(
         Icon::Key,
-        app.tr("Lưu & kiểm tra"),
+        app.tr("Lưu"),
         (idle && !app.hf_token_input.trim().is_empty()).then_some(Message::SaveHfToken),
         Button::Secondary,
     )]
-    .spacing(8);
+    .spacing(6);
     if hf_configured {
         hf_actions = hf_actions
             .push(command(
@@ -2324,45 +2111,45 @@ fn settings(app: &App) -> Ui<'_> {
             ));
     }
     let hf_block = column![
-        row![bold(app.tr("Hugging Face Token"), 13, TEXT), hf_pill,]
+        row![bold(app.tr("Hugging Face Token"), 13, TEXT), hf_pill]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
         label(
-            app.tr(
-                "Lưu an toàn trong OS Keyring (Secret Service / Keychain / Credential Manager)."
-            ),
-            12,
+            app.tr("OS Keyring · Chỉ cần nếu chưa cache trên Drive."),
+            11,
             MUTED,
         ),
-        input("hf_...", &app.hf_token_input, Message::HfTokenInput)
-            .secure(true)
-            .on_submit(Message::SaveHfToken),
-        hf_actions,
+        row![
+            input("hf_...", &app.hf_token_input, Message::HfTokenInput)
+                .secure(true)
+                .on_submit(Message::SaveHfToken)
+                .width(Fill),
+            hf_actions,
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
     ]
-    .spacing(10);
+    .spacing(8);
 
-    let yt_detail = match tools.and_then(|t| t.yt_dlp_version.as_deref()) {
-        Some(ver) if yt_ready => app.tr_args("Sẵn sàng · v{0}", &[&ver]),
-        _ if yt_ready => app.tr("Sẵn sàng · Hỗ trợ tải video & playlist").to_string(),
-        _ => app
-            .tr("Chỉ cần khi nhập link hoặc playlist từ YouTube.")
-            .to_string(),
+    let yt_meta = match tools.and_then(|t| t.yt_dlp_version.as_deref()) {
+        Some(ver) if yt_ready => format!("v{ver} · YouTube"),
+        _ => app.tr("Chỉ cần cho link YouTube.").to_string(),
     };
     let yt_block = row![
         column![
             row![
-                bold("YouTube Downloader (yt-dlp)", 13, TEXT),
+                bold("YouTube (yt-dlp)", 13, TEXT),
                 if yt_ready {
                     pill_icon(Icon::CheckCircle, app.tr("Sẵn sàng"), ACCENT, DARK_GREEN)
                 } else {
-                    pill(app.tr("Chỉ dùng cho YouTube"), INFO, DARK_INFO)
+                    pill(app.tr("Khi cần"), INFO, DARK_INFO)
                 },
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
-            label(yt_detail, 12, MUTED),
+            mono(yt_meta, 11, MUTED),
         ]
-        .spacing(4)
+        .spacing(3)
         .width(Fill),
         command_icon(
             Icon::Download,
@@ -2375,14 +2162,23 @@ fn settings(app: &App) -> Ui<'_> {
             Button::Secondary,
         ),
     ]
-    .spacing(12)
+    .spacing(10)
     .align_y(alignment::Vertical::Center);
 
-    let optional_section = column![
-        title(
-            app.tr("Tùy chọn tăng tốc & công cụ theo nhu cầu"),
-            app.tr("Không bắt buộc để bắt đầu. Thêm sau nếu muốn khởi động nhanh hơn hoặc nhập từ YouTube.")
-        ),
+    let optional_col = column![
+        row![
+            bold(app.tr("Tùy chọn tăng tốc"), 15, TEXT).width(Fill),
+            label(
+                if drive_cache_ready && yt_ready {
+                    app.tr("Đã cấu hình")
+                } else {
+                    app.tr("Không bắt buộc")
+                },
+                11,
+                SUBTLE,
+            ),
+        ]
+        .align_y(alignment::Vertical::Center),
         horizontal_rule(1),
         drive_block,
         horizontal_rule(1),
@@ -2390,33 +2186,120 @@ fn settings(app: &App) -> Ui<'_> {
         horizontal_rule(1),
         yt_block,
     ]
-    .spacing(16);
-    page = page.push(card(optional_section).padding(20).max_width(1040));
+    .spacing(12);
 
-    // Section 4: Language preferences
-    let lang_section = column![
-        title(
-            app.tr("Ngôn ngữ mặc định"),
-            app.tr("Chọn ngôn ngữ giao diện và cặp dịch mặc định cho bài giảng mới.")
-        ),
-        horizontal_rule(1),
-        field(
-            app.tr("Ngôn ngữ giao diện"),
-            dropdown(Language::ALL, Some(app.prefs.ui_lang), Message::UiLanguage)
-        ),
-        language_fields(
-            app,
-            app.tr("Ngôn ngữ đầu vào mặc định"),
-            app.tr("Ngôn ngữ đầu ra mặc định"),
-            app.prefs.default_source_lang,
-            app.prefs.default_target_lang,
-            Message::DefaultSourceLanguage,
-            Message::DefaultTargetLanguage,
-        ),
+    let left_col = column![
+        card(required_col).padding(18),
+        card(optional_col).padding(18)
     ]
     .spacing(14);
-    page = page.push(card(lang_section).padding(20).max_width(1040));
 
+    // RIGHT COLUMN (5/12): Model & GPU + Languages
+    let cache_strip: Ui<'_> = if selected_model_cached {
+        container(
+            row![
+                icon(Icon::CloudDone, 16.0, ACCENT),
+                label(app.tr("Đã cache trên Drive"), 11, TEXT).width(Fill),
+                pill_icon(Icon::CheckCircle, app.tr("Đã cache"), ACCENT, DARK_GREEN),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        )
+        .width(Fill)
+        .padding([9, 12])
+        .style(|_| painted(ELEVATED, ACCENT.scale_alpha(0.28), 8.0))
+        .into()
+    } else {
+        container(
+            row![
+                icon(
+                    Icon::CloudOff,
+                    16.0,
+                    if drive_connected { AMBER } else { SUBTLE },
+                ),
+                label(app.tr("Lần chạy đầu sẽ tự tải"), 11, MUTED).width(Fill),
+                pill(
+                    app.tr("Chưa cache"),
+                    if drive_connected { AMBER } else { INFO },
+                    if drive_connected {
+                        DARK_AMBER
+                    } else {
+                        DARK_INFO
+                    },
+                ),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        )
+        .width(Fill)
+        .padding([9, 12])
+        .style(|_| painted(ELEVATED, LINE, 8.0))
+        .into()
+    };
+
+    let model_card = card(
+        column![
+            bold(app.tr("Model & GPU"), 15, TEXT),
+            horizontal_rule(1),
+            field(
+                app.tr("Model AI mặc định"),
+                dropdown(
+                    LlmModelPreset::ALL,
+                    Some(app.prefs.llm_model),
+                    Message::DefaultLlmModel,
+                ),
+            ),
+            field(
+                app.tr("Thứ tự ưu tiên GPU"),
+                dropdown(
+                    ColabGpuOrder::ALL,
+                    Some(app.prefs.colab_gpu),
+                    Message::DefaultColabGpu,
+                ),
+            ),
+            cache_strip,
+        ]
+        .spacing(12),
+    )
+    .padding(18);
+
+    let lang_card = card(
+        column![
+            bold(app.tr("Ngôn ngữ"), 15, TEXT),
+            horizontal_rule(1),
+            field(
+                app.tr("Ngôn ngữ giao diện"),
+                dropdown(Language::ALL, Some(app.prefs.ui_lang), Message::UiLanguage),
+            ),
+            language_fields(
+                app,
+                app.tr("Đầu vào"),
+                app.tr("Đầu ra"),
+                app.prefs.default_source_lang,
+                app.prefs.default_target_lang,
+                Message::DefaultSourceLanguage,
+                Message::DefaultTargetLanguage,
+            ),
+        ]
+        .spacing(12),
+    )
+    .padding(18);
+
+    let right_col = column![model_card, lang_card].spacing(14);
+
+    let grid: Ui<'_> = if app.size.width >= 1080.0 {
+        row![
+            left_col.width(Length::FillPortion(7)),
+            right_col.width(Length::FillPortion(5)),
+        ]
+        .spacing(14)
+        .align_y(alignment::Vertical::Top)
+        .into()
+    } else {
+        column![left_col, right_col].spacing(14).into()
+    };
+
+    page = page.push(grid);
     page.into()
 }
 
@@ -4713,6 +4596,83 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
             .spacing(12)
             .into(),
         ),
+        Modal::DriveAuth { url, confirming } => (
+            app.tr("Cấp quyền Google Drive cho Colab"),
+            app.tr("Google Colab cần bạn cho phép gắn Google Drive một lần để đọc bộ nhớ đệm model."),
+            column![
+                container(
+                    column![
+                        bold(app.tr("1. Cấp quyền trên trình duyệt"), 13, TEXT),
+                        label(
+                            app.tr("Trình duyệt đã được mở. Hãy chọn đúng tài khoản Google đang dùng với Colab rồi bấm Cho phép (Allow)."),
+                            11,
+                            MUTED,
+                        ),
+                        mono(url, 10, SUBTLE),
+                        command_icon(
+                            Icon::OpenInNew,
+                            app.tr("Mở lại trình duyệt"),
+                            Some(Message::OpenColabLoginUrl(url.clone())),
+                            Button::Secondary,
+                        ),
+                    ]
+                    .spacing(8),
+                )
+                .width(Fill)
+                .padding(13)
+                .style(|_| painted(ELEVATED, LINE, 9.0)),
+                container(
+                    column![
+                        bold(app.tr("2. Quay lại Speeto để tiếp tục"), 13, TEXT),
+                        label(
+                            app.tr("Sau khi trình duyệt báo đã cấp quyền xong, bấm nút bên dưới để Speeto gắn Google Drive và chạy tiếp."),
+                            11,
+                            MUTED,
+                        ),
+                    ]
+                    .spacing(8),
+                )
+                .width(Fill)
+                .padding(13)
+                .style(|_| painted(ELEVATED, LINE, 9.0)),
+                container(
+                    row![
+                        icon(Icon::Lock, 15.0, ACCENT),
+                        label(
+                            app.tr("Chỉ cần cấp quyền một lần cho tài khoản Google Colab. Các lần chạy sau sẽ tự động gắn Drive."),
+                            11,
+                            MUTED,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .width(Fill)
+                .padding([9, 12])
+                .style(|_| painted(DARK_GREEN, ACCENT.scale_alpha(0.24), 8.0)),
+                row![
+                    Space::with_width(Fill),
+                    command(
+                        app.tr("Bỏ qua"),
+                        (!*confirming).then_some(Message::CancelDriveAuth),
+                        Button::Secondary,
+                    ),
+                    command_icon(
+                        Icon::CheckCircle,
+                        if *confirming {
+                            app.tr("Đang gắn Google Drive…")
+                        } else {
+                            app.tr("Tôi đã cấp quyền — Tiếp tục")
+                        },
+                        (!*confirming).then_some(Message::ConfirmDriveAuth),
+                        Button::Primary,
+                    ),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12)
+            .into(),
+        ),
         Modal::Onboarding => {
             let health = app.health.as_ref();
             let tools = app.tools.as_ref();
@@ -4960,7 +4920,10 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
         body
     ]
     .spacing(15);
-    if matches!(modal, Modal::Onboarding | Modal::ColabLogin { .. }) {
+    if matches!(
+        modal,
+        Modal::Onboarding | Modal::ColabLogin { .. } | Modal::DriveAuth { .. }
+    ) {
         if let Some(busy_msg) = &app.tools_busy {
             content = content.push(notice(app.tr(busy_msg), false));
         }
@@ -4977,6 +4940,7 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                     | Modal::Import { .. }
                     | Modal::Batch(_)
                     | Modal::ColabLogin { .. }
+                    | Modal::DriveAuth { .. }
                     | Modal::Onboarding
             ) {
                 660

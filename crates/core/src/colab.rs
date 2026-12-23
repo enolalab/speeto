@@ -408,7 +408,33 @@ impl InferenceProvider for ColabCli {
         let remote_dir = Self::remote_dir(request.run.job_id);
         match request.checkpoint {
             0 => {
-                let wheels_dir = format!("{}/wheels", self.config.drive_dir.trim_end_matches('/'));
+                let folder = {
+                    let trimmed = self.config.drive_folder.trim().trim_matches('/');
+                    if trimmed.is_empty() {
+                        "Speeto"
+                    } else {
+                        trimmed
+                    }
+                };
+                let effective_drive_dir = env_non_empty("SPEETO_DRIVE_DIR")
+                    .unwrap_or_else(|| format!("/content/drive/MyDrive/{folder}"));
+                if self.config.drive_enabled {
+                    if let Err(err) = crate::tools::run_colab_drivemount(
+                        &self.config.binary,
+                        self.config.session_config.as_deref(),
+                        &session,
+                        "/content/drive",
+                        false,
+                        std::time::Duration::from_secs(120),
+                    ) {
+                        if Self::verbose() {
+                            eprintln!(
+                                "[colab:drive] drivemount skipped ({err}); falling back to Hugging Face."
+                            );
+                        }
+                    }
+                }
+                let wheels_dir = format!("{}/wheels", effective_drive_dir.trim_end_matches('/'));
                 let probe_script = format!(
                     concat!(
                         "import os, re, torch\n",
@@ -451,100 +477,14 @@ impl InferenceProvider for ColabCli {
                         .contains("gemma4");
                 let need_bnb = probe_out.contains("need_bnb=1");
                 let need_tf = is_gemma4 && probe_out.contains("need_tf=1");
-                let mut has_wheels = probe_out.contains("has_wheels=1");
-                let mut effective_wheels_dir = wheels_dir;
-
-                let rclone_temp = if self.config.drive_enabled {
-                    if self
-                        .config
-                        .rclone_config
-                        .as_ref()
-                        .is_some_and(|path| path.is_file())
-                    {
-                        None
-                    } else {
-                        crate::secrets::get_secret(crate::secrets::RCLONE_CONF_KEY)
-                            .and_then(|conf| crate::secrets::temp_secret_file(&conf).ok())
-                    }
-                } else {
-                    None
-                };
-                let rclone_conf_path = self
-                    .config
-                    .rclone_config
-                    .as_deref()
-                    .filter(|path| path.is_file())
-                    .or_else(|| rclone_temp.as_ref().map(|tmp| tmp.path()));
-                let use_rclone = self.config.drive_enabled && rclone_conf_path.is_some();
+                let has_wheels = probe_out.contains("has_wheels=1");
+                let effective_wheels_dir = wheels_dir;
 
                 self.upload_file(
                     &session,
                     request.audio_artifact,
                     &format!("{remote_dir}/audio.flac"),
                 )?;
-
-                if use_rclone {
-                    if let Some(conf_path) = rclone_conf_path {
-                        self.upload_file(
-                            &session,
-                            conf_path,
-                            &format!("{remote_dir}/.rclone.conf"),
-                        )?;
-                        if !has_wheels {
-                            let drive_folder = self.config.drive_folder.trim().trim_matches('/');
-                            let folder = if drive_folder.is_empty() {
-                                DEFAULT_DRIVE_FOLDER
-                            } else {
-                                drive_folder
-                            };
-                            let rclone_setup = format!(
-                                concat!(
-                                    "import io, os, shutil, subprocess, urllib.request, zipfile\n",
-                                    "conf = {conf:?}\n",
-                                    "if os.path.isfile(conf):\n",
-                                    "    os.chmod(conf, 0o600)\n",
-                                    "rclone_bin = shutil.which('rclone') or '/usr/local/bin/rclone'\n",
-                                    "if not os.path.isfile(rclone_bin):\n",
-                                    "    req = urllib.request.Request('https://downloads.rclone.org/rclone-current-linux-amd64.zip', headers={{'User-Agent': 'curl/8.0'}})\n",
-                                    "    data = urllib.request.urlopen(req, timeout=60).read()\n",
-                                    "    with zipfile.ZipFile(io.BytesIO(data)) as zf:\n",
-                                    "        member = next((n for n in zf.namelist() if n.endswith('/rclone')), None)\n",
-                                    "        if member:\n",
-                                    "            with open('/usr/local/bin/rclone', 'wb') as out:\n",
-                                    "                out.write(zf.read(member))\n",
-                                    "            os.chmod('/usr/local/bin/rclone', 0o755)\n",
-                                    "            rclone_bin = '/usr/local/bin/rclone'\n",
-                                    "if os.path.isfile(rclone_bin) and os.path.isfile(conf):\n",
-                                    "    remote_wheels = f'speeto-drive:{folder}/wheels'\n",
-                                    "    ls = subprocess.run([rclone_bin, '--config', conf, 'lsf', remote_wheels], capture_output=True, text=True, timeout=30)\n",
-                                    "    if ls.returncode == 0 and ls.stdout.strip():\n",
-                                    "        os.makedirs('/tmp/fw_wheels', exist_ok=True)\n",
-                                    "        cp = subprocess.run([rclone_bin, '--config', conf, 'copy', '--transfers', '8', '--fast-list', remote_wheels, '/tmp/fw_wheels'], capture_output=True, text=True, timeout=180)\n",
-                                    "        if cp.returncode == 0:\n",
-                                    "            print('[fw:wheels] rclone_ready=1')\n",
-                                ),
-                                conf = format!("{remote_dir}/.rclone.conf"),
-                                folder = folder,
-                            );
-                            if let Ok((out, _)) = self.run_cli(
-                                &[
-                                    "exec".into(),
-                                    "-s".into(),
-                                    session.clone(),
-                                    "--timeout".into(),
-                                    "240".into(),
-                                ],
-                                Some(&rclone_setup),
-                                &[],
-                            ) {
-                                if out.contains("rclone_ready=1") {
-                                    has_wheels = true;
-                                    effective_wheels_dir = "/tmp/fw_wheels".to_string();
-                                }
-                            }
-                        }
-                    }
-                }
 
                 if let Some(token) = &self.config.hf_token {
                     let mut token_file = tempfile::NamedTempFile::new()?;
@@ -575,7 +515,7 @@ impl InferenceProvider for ColabCli {
                     "source": request.source,
                     "asrModel": self.config.asr_model,
                     "llmModel": self.config.llm_model,
-                    "driveDir": self.config.drive_dir,
+                    "driveDir": effective_drive_dir,
                     "driveEnabled": self.config.drive_enabled,
                     "driveFolder": self.config.drive_folder,
                     "rcloneRemote": crate::tools::RCLONE_REMOTE_NAME,

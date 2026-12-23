@@ -296,6 +296,10 @@ pub enum Modal {
         url: String,
         code: String,
     },
+    DriveAuth {
+        url: String,
+        confirming: bool,
+    },
     Onboarding,
 }
 
@@ -454,6 +458,8 @@ pub enum Message {
     DriveConnectionChanged(String, Reply<(Prefs, ToolsStatus)>),
     WarmDriveCache,
     DriveCacheWarmed(Reply<ToolsStatus>),
+    ConfirmDriveAuth,
+    CancelDriveAuth,
 }
 
 pub struct App {
@@ -579,6 +585,7 @@ impl App {
     }
 
     pub fn boot() -> (Self, Task<Message>) {
+        localizer_core::tools::enable_interactive_drive_auth();
         let service = BaseDirs::new()
             .ok_or("Không tìm thấy thư mục dữ liệu cục bộ.")
             .and_then(|dirs| {
@@ -675,6 +682,8 @@ impl App {
             .any(|job| matches!(job.status, Status::Running | Status::Queued))
             || self.pending_job.is_some()
             || self.yt_active.is_some()
+            || self.tools_busy.is_some()
+            || matches!(self.modal, Some(Modal::DriveAuth { .. }))
             || self.player.as_ref().is_some_and(|player| !player.paused())
         {
             time::every(Duration::from_millis(350)).map(|_| Message::Tick)
@@ -1563,6 +1572,20 @@ impl App {
                 }
             }
             Message::Tick => {
+                if let Some(service) = self.service.as_ref() {
+                    match service.pending_drive_auth() {
+                        Some(prompt) if !matches!(self.modal, Some(Modal::DriveAuth { .. })) => {
+                            self.modal = Some(Modal::DriveAuth {
+                                url: prompt.url,
+                                confirming: false,
+                            });
+                        }
+                        None if matches!(self.modal, Some(Modal::DriveAuth { .. })) => {
+                            self.modal = None;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(player) = self.player.as_ref() {
                     if let Some(event) = player.audio_event() {
                         return self.update(
@@ -1995,6 +2018,12 @@ impl App {
                         }
                     }
                     Err(error) => self.error(error),
+                }
+            }
+            Message::Close if matches!(self.modal, Some(Modal::DriveAuth { .. })) => {
+                self.modal = None;
+                if let Some(service) = self.service.as_ref() {
+                    service.cancel_drive_auth();
                 }
             }
             Message::Close if !self.busy && self.modal.is_some() => {
@@ -2780,12 +2809,31 @@ impl App {
             Message::WarmDriveCache => {}
             Message::DriveCacheWarmed(reply) => {
                 self.tools_busy = None;
+                if matches!(self.modal, Some(Modal::DriveAuth { .. })) {
+                    self.modal = None;
+                }
                 match reply {
                     Ok(status) => {
                         self.tools = Some(status);
                         self.success("Đã nạp sẵn cache model & wheels lên Google Drive.");
                     }
                     Err(error) => self.error(error),
+                }
+            }
+            Message::ConfirmDriveAuth => {
+                if let Some(Modal::DriveAuth { confirming, .. }) = &mut self.modal {
+                    if !*confirming {
+                        *confirming = true;
+                        if let Some(service) = self.service.as_ref() {
+                            service.confirm_drive_auth();
+                        }
+                    }
+                }
+            }
+            Message::CancelDriveAuth => {
+                self.modal = None;
+                if let Some(service) = self.service.as_ref() {
+                    service.cancel_drive_auth();
                 }
             }
         }

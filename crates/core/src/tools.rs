@@ -9,7 +9,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const COLAB_KEYRING_SERVICE: &str = "google-colab-cli";
@@ -1025,10 +1027,6 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
     let folder = validate_drive_folder(folder)?;
     let colab_bin = find_colab_binary_in(Some(root))
         .ok_or_else(|| Error::Invalid("Chưa tìm thấy Colab CLI trên máy.".into()))?;
-    let Some((conf_text, _)) = load_rclone_config() else {
-        return Err(Error::Invalid("Chưa kết nối Google Drive.".into()));
-    };
-    let conf_tmp = crate::secrets::temp_secret_file(&conf_text)?;
 
     let mut new_cmd = Command::new(&colab_bin);
     new_cmd.args(["--auth", "oauth2", "new", "-s", WARMUP_SESSION_NAME]);
@@ -1046,6 +1044,16 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
         session_name: WARMUP_SESSION_NAME.to_string(),
     };
 
+    // Mount Google Drive via official `colab drivemount` (no rclone inside Colab VM).
+    run_colab_drivemount(
+        &colab_bin,
+        None,
+        WARMUP_SESSION_NAME,
+        "/content/drive",
+        true,
+        Duration::from_secs(120),
+    )?;
+
     let prep_code = "import os\nos.makedirs('/content/fw_warmup', exist_ok=True)\n";
     let mut prep_cmd = Command::new(&colab_bin);
     prep_cmd.args([
@@ -1062,18 +1070,6 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
         Duration::from_secs(90),
         Some(prep_code.as_bytes()),
     )?;
-
-    let mut up_conf = Command::new(&colab_bin);
-    up_conf
-        .args(["--auth", "oauth2", "upload", "-s", WARMUP_SESSION_NAME])
-        .arg(conf_tmp.path())
-        .arg("/content/fw_warmup/.rclone.conf");
-    let up_out = run_command_timeout(&mut up_conf, Duration::from_secs(60), None)?;
-    if !up_out.status.success() {
-        return Err(Error::Invalid(
-            "Không thể tải cấu hình rclone lên phiên Colab.".into(),
-        ));
-    }
 
     if let Some(token) = resolve_hf_token() {
         let mut temp = tempfile::NamedTempFile::new()?;
@@ -1106,72 +1102,46 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
     let models_json = serde_json::to_string(&models)?;
     let script = format!(
         concat!(
-            "import io, json, os, shutil, subprocess, sys, threading, urllib.request, zipfile\n",
+            "import json, os, shutil, subprocess, sys, threading\n",
             "BASE = '/content/fw_warmup'\n",
             "TMP = '/tmp/fw_warm'\n",
-            "CONF = os.path.join(BASE, '.rclone.conf')\n",
             "TOK = os.path.join(BASE, '.hf_token')\n",
-            "REMOTE = {remote:?} + ':' + {folder:?}\n",
+            "DRIVE_MODELS = os.path.join('/content/drive/MyDrive', {folder:?}, 'models')\n",
             "MODELS = json.loads({models_json:?})\n",
             "os.makedirs(TMP, exist_ok=True)\n",
+            "os.makedirs(DRIVE_MODELS, exist_ok=True)\n",
             "_hb_stop = threading.Event()\n",
             "def _hb_loop():\n",
             "    while not _hb_stop.wait(20):\n",
             "        print('[fw:warmup] working...', flush=True)\n",
             "threading.Thread(target=_hb_loop, daemon=True).start()\n",
             "try:\n",
-            "    if os.path.isfile(CONF):\n",
-            "        os.chmod(CONF, 0o600)\n",
             "    if os.path.isfile(TOK):\n",
             "        os.environ['HF_TOKEN'] = open(TOK, encoding='utf-8').read().strip()\n",
             "    os.environ['HF_XET_HIGH_PERFORMANCE'] = '1'\n",
-            "    rclone_bin = shutil.which('rclone') or '/usr/local/bin/rclone'\n",
-            "    if not os.path.isfile(rclone_bin):\n",
-            "        req = urllib.request.Request('https://downloads.rclone.org/rclone-current-linux-amd64.zip', headers={{'User-Agent': 'curl/8.0'}})\n",
-            "        data = urllib.request.urlopen(req, timeout=90).read()\n",
-            "        with zipfile.ZipFile(io.BytesIO(data)) as zf:\n",
-            "            member = next((n for n in zf.namelist() if n.endswith('/rclone')), None)\n",
-            "            with open('/usr/local/bin/rclone', 'wb') as f:\n",
-            "                f.write(zf.read(member))\n",
-            "        os.chmod('/usr/local/bin/rclone', 0o755)\n",
-            "        rclone_bin = '/usr/local/bin/rclone'\n",
-            "    wls = subprocess.run([rclone_bin, '--config', CONF, 'lsf', '--files-only', f'{{REMOTE}}/wheels'], capture_output=True, text=True)\n",
-            "    if wls.returncode == 0 and any(line.strip().endswith('.whl') for line in wls.stdout.splitlines()):\n",
-            "        print('[fw:warmup] skip existing wheels', flush=True)\n",
-            "    else:\n",
-            "        print('[fw:warmup] downloading wheels...', flush=True)\n",
-            "        wheels_dir = os.path.join(TMP, 'wheels')\n",
-            "        os.makedirs(wheels_dir, exist_ok=True)\n",
-            "        subprocess.run([sys.executable, '-m', 'pip', 'download', '--no-cache-dir', '-q', '-d', wheels_dir,\n",
-            "            'faster-whisper==1.2.1', 'av<19', 'langdetect==1.0.9',\n",
-            "            'transformers>=5.10.1', 'accelerate', 'bitsandbytes', 'vieneu', 'soundfile'], check=True)\n",
-            "        print('[fw:warmup] uploading wheels to Drive...', flush=True)\n",
-            "        subprocess.run([rclone_bin, '--config', CONF, 'copy', '--transfers', '4', '--drive-chunk-size', '64M', wheels_dir, f'{{REMOTE}}/wheels'], check=True)\n",
-            "        shutil.rmtree(wheels_dir, ignore_errors=True)\n",
             "    subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-q', '-U', 'huggingface_hub'], check=True)\n",
             "    from huggingface_hub import snapshot_download\n",
-            "    ls = subprocess.run([rclone_bin, '--config', CONF, 'lsf', '--dirs-only', f'{{REMOTE}}/models'], capture_output=True, text=True)\n",
-            "    existing = {{line.strip().rstrip('/') for line in ls.stdout.splitlines() if line.strip()}} if ls.returncode == 0 else set()\n",
             "    for repo_id, slug in MODELS:\n",
-            "        if slug in existing:\n",
+            "        drive_dst = os.path.join(DRIVE_MODELS, slug)\n",
+            "        if os.path.isdir(drive_dst) and any(os.scandir(drive_dst)):\n",
             "            print(f'[fw:warmup] skip existing {{slug}}', flush=True)\n",
             "            continue\n",
-            "        dst = os.path.join(TMP, 'models', slug)\n",
-            "        os.makedirs(dst, exist_ok=True)\n",
+            "        tmp_dst = os.path.join(TMP, slug)\n",
+            "        os.makedirs(tmp_dst, exist_ok=True)\n",
             "        print(f'[fw:warmup] downloading {{repo_id}}...', flush=True)\n",
-            "        snapshot_download(repo_id=repo_id, local_dir=dst, token=os.environ.get('HF_TOKEN') or None)\n",
-            "        print(f'[fw:warmup] uploading {{slug}} to Drive...', flush=True)\n",
-            "        subprocess.run([rclone_bin, '--config', CONF, 'copy', '--transfers', '4', '--drive-chunk-size', '64M', dst, f'{{REMOTE}}/models/{{slug}}'], check=True)\n",
-            "        shutil.rmtree(dst, ignore_errors=True)\n",
+            "        snapshot_download(repo_id=repo_id, local_dir=tmp_dst, token=os.environ.get('HF_TOKEN') or None)\n",
+            "        print(f'[fw:warmup] saving {{slug}} to Google Drive...', flush=True)\n",
+            "        if os.path.isdir(drive_dst):\n",
+            "            shutil.rmtree(drive_dst, ignore_errors=True)\n",
+            "        shutil.copytree(tmp_dst, drive_dst)\n",
+            "        shutil.rmtree(tmp_dst, ignore_errors=True)\n",
             "    print('[fw:warmup:done]', flush=True)\n",
             "finally:\n",
             "    _hb_stop.set()\n",
-            "    for p in (CONF, TOK):\n",
-            "        if os.path.isfile(p):\n",
-            "            os.remove(p)\n",
+            "    if os.path.isfile(TOK):\n",
+            "        os.remove(TOK)\n",
             "    shutil.rmtree(TMP, ignore_errors=True)\n",
         ),
-        remote = RCLONE_REMOTE_NAME,
         folder = folder,
         models_json = models_json,
     );
@@ -1350,6 +1320,324 @@ impl Drop for PendingColabLogin {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveAuthPrompt {
+    pub url: String,
+    pub session: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveAuthDecision {
+    Continue,
+    Cancel,
+}
+
+struct PendingDriveAuthState {
+    prompt: DriveAuthPrompt,
+    responder: Option<mpsc::Sender<DriveAuthDecision>>,
+}
+
+struct DriveAuthBridge {
+    ui_attached: AtomicBool,
+    state: Mutex<Option<PendingDriveAuthState>>,
+}
+
+impl DriveAuthBridge {
+    fn new(ui_attached: bool) -> Self {
+        Self {
+            ui_attached: AtomicBool::new(ui_attached),
+            state: Mutex::new(None),
+        }
+    }
+
+    fn is_ui_attached(&self) -> bool {
+        self.ui_attached.load(Ordering::SeqCst)
+    }
+
+    fn enable_ui(&self) {
+        self.ui_attached.store(true, Ordering::SeqCst);
+    }
+
+    fn pending(&self) -> Option<DriveAuthPrompt> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|item| item.prompt.clone()))
+    }
+
+    fn set_pending(&self, prompt: DriveAuthPrompt, responder: mpsc::Sender<DriveAuthDecision>) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = Some(PendingDriveAuthState {
+                prompt,
+                responder: Some(responder),
+            });
+        }
+    }
+
+    fn respond(&self, decision: DriveAuthDecision) -> bool {
+        let sender = if let Ok(mut guard) = self.state.lock() {
+            let tx = guard.as_mut().and_then(|item| item.responder.take());
+            if decision == DriveAuthDecision::Cancel {
+                *guard = None;
+            }
+            tx
+        } else {
+            None
+        };
+        sender.is_some_and(|tx| tx.send(decision).is_ok())
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = None;
+        }
+    }
+}
+
+struct DriveAuthClearGuard<'a>(&'a DriveAuthBridge);
+
+impl Drop for DriveAuthClearGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+fn global_drive_auth() -> &'static DriveAuthBridge {
+    static BRIDGE: OnceLock<DriveAuthBridge> = OnceLock::new();
+    BRIDGE.get_or_init(|| DriveAuthBridge::new(false))
+}
+
+pub fn enable_interactive_drive_auth() {
+    global_drive_auth().enable_ui();
+}
+
+pub fn pending_drive_auth() -> Option<DriveAuthPrompt> {
+    global_drive_auth().pending()
+}
+
+pub fn confirm_drive_auth() -> bool {
+    global_drive_auth().respond(DriveAuthDecision::Continue)
+}
+
+pub fn cancel_drive_auth() -> bool {
+    global_drive_auth().respond(DriveAuthDecision::Cancel)
+}
+
+pub fn extract_drive_auth_url(text: &str) -> Option<String> {
+    let search_slice = text
+        .find("Google Drive Authorization needed")
+        .or_else(|| text.find("Please visit:"))
+        .map(|idx| &text[idx..])
+        .or_else(|| {
+            text.find("https://accounts.google.com/")
+                .map(|idx| &text[idx..])
+        })?;
+    let start = search_slice.find("https://")?;
+    let tail = &search_slice[start..];
+    let end = tail
+        .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\''))
+        .unwrap_or(tail.len());
+    let url = tail[..end].trim();
+    if url.starts_with("https://") && url.len() > "https://".len() {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn run_colab_drivemount(
+    colab_bin: &Path,
+    session_config: Option<&Path>,
+    session: &str,
+    mount_point: &str,
+    use_oauth2: bool,
+    mount_timeout: Duration,
+) -> Result<()> {
+    run_colab_drivemount_with_bridge(
+        colab_bin,
+        session_config,
+        session,
+        mount_point,
+        use_oauth2,
+        mount_timeout,
+        Duration::from_secs(300),
+        true,
+        global_drive_auth(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_colab_drivemount_with_bridge(
+    colab_bin: &Path,
+    session_config: Option<&Path>,
+    session: &str,
+    mount_point: &str,
+    use_oauth2: bool,
+    mount_timeout: Duration,
+    auth_wait_timeout: Duration,
+    open_browser: bool,
+    bridge: &DriveAuthBridge,
+) -> Result<()> {
+    let mut cmd = Command::new(colab_bin);
+    cmd.env("PYTHONUNBUFFERED", "1");
+    #[cfg(unix)]
+    {
+        // Prevent colab_cli's webbrowser.open() from spawning a browser child
+        // that inherits stdout/stderr pipes; Speeto opens the URL cleanly itself.
+        cmd.env("BROWSER", "true");
+    }
+    if let Some(cfg) = session_config {
+        cmd.arg("--config").arg(cfg);
+    }
+    if use_oauth2 {
+        cmd.args(["--auth", "oauth2"]);
+    }
+    cmd.args(["drivemount", "-s", session, mount_point])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setsid() -> i32;
+        }
+        // SAFETY: setsid(2) is POSIX async-signal-safe and detaches the child
+        // from any controlling terminal so colab_cli reads from piped stdin
+        // instead of opening /dev/tty.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd.spawn()?;
+    let mut stdin = child.stdin.take();
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        let tx_out = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                let _ = tx_out.send(line);
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                let _ = tx.send(line);
+            }
+        });
+    }
+
+    let mut deadline = Instant::now() + mount_timeout;
+    let mut prompted = false;
+    let mut transcript = String::new();
+    let mut pending_rx: Option<Receiver<DriveAuthDecision>> = None;
+    let mut _clear_guard: Option<DriveAuthClearGuard<'_>> = None;
+
+    loop {
+        while let Ok(line) = rx.try_recv() {
+            transcript.push_str(&line);
+            transcript.push('\n');
+        }
+
+        if !prompted {
+            if let Some(url) = extract_drive_auth_url(&transcript) {
+                prompted = true;
+                if !bridge.is_ui_attached() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Invalid(
+                        "Cần cấp quyền Google Drive cho Colab CLI (chế độ không có giao diện)."
+                            .into(),
+                    ));
+                }
+                if open_browser {
+                    let _ = open_url_in_browser(&url);
+                }
+                let (resp_tx, resp_rx) = mpsc::channel();
+                bridge.set_pending(
+                    DriveAuthPrompt {
+                        url,
+                        session: session.to_string(),
+                    },
+                    resp_tx,
+                );
+                _clear_guard = Some(DriveAuthClearGuard(bridge));
+                pending_rx = Some(resp_rx);
+                deadline = Instant::now() + auth_wait_timeout;
+            }
+        }
+
+        if let Some(decision_rx) = &pending_rx {
+            match decision_rx.try_recv() {
+                Ok(DriveAuthDecision::Continue) => {
+                    if let Some(mut pipe) = stdin.take() {
+                        let _ = pipe.write_all(b"\n");
+                        let _ = pipe.flush();
+                    }
+                    pending_rx = None;
+                    deadline = Instant::now() + mount_timeout;
+                }
+                Ok(DriveAuthDecision::Cancel) | Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Invalid("Đã bỏ qua cấp quyền Google Drive.".into()));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(status) = child.try_wait()? {
+            std::thread::sleep(Duration::from_millis(80));
+            while let Ok(line) = rx.try_recv() {
+                transcript.push_str(&line);
+                transcript.push('\n');
+            }
+            if status.success()
+                && !transcript.contains("Drive credentials could not be propagated")
+                && !transcript.contains("mount failed")
+            {
+                return Ok(());
+            }
+            if transcript.contains("Drive credentials could not be propagated") {
+                return Err(Error::Invalid(
+                    "Không thể xác thực Google Drive với Colab — hãy chọn đúng tài khoản Google đang dùng với Colab rồi thử lại."
+                        .into(),
+                ));
+            }
+            let detail = last_non_empty_line(&transcript)
+                .unwrap_or("Không thể gắn Google Drive trên Colab.");
+            return Err(Error::Invalid(format!(
+                "Không thể gắn Google Drive trên Colab: {detail}"
+            )));
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let msg = if pending_rx.is_some() {
+                "Hết thời gian chờ xác nhận cấp quyền Google Drive."
+            } else {
+                "Quá thời gian chờ khi gắn Google Drive trên Colab."
+            };
+            return Err(Error::Invalid(msg.into()));
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn open_url_in_browser(url: &str) -> Result<()> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") {
@@ -1357,17 +1645,30 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(trimmed).spawn()?;
+        Command::new("open")
+            .arg(trimmed)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
     }
     #[cfg(target_os = "windows")]
     {
         Command::new("cmd")
             .args(["/C", "start", "", trimmed])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(trimmed).spawn()?;
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
     }
     Ok(())
 }
@@ -1773,5 +2074,147 @@ mod tests {
         );
         assert_eq!(parse_ffmpeg_version("ffprobe version 6.1.1"), None);
         assert_eq!(parse_ffmpeg_version(""), None);
+    }
+
+    #[test]
+    fn extract_drive_auth_url_parses_colab_drivemount_output() {
+        let output = "\
+[colab] Intercepted Drive Auth Request. Connecting to https://colab.research.google.com...
+
+[colab] REQUIRED: Google Drive Authorization needed.
+Please visit:
+
+https://accounts.google.com/o/oauth2/auth?client_id=abc&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive&state=xyz
+
+[colab] Opened the authorization page in your default browser.
+Press Enter after you have granted access... ";
+        assert_eq!(
+            extract_drive_auth_url(output).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?client_id=abc&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive&state=xyz")
+        );
+        assert_eq!(extract_drive_auth_url("no url here"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_colab_drivemount_waits_for_user_confirm_and_resumes() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_colab");
+        fs::write(
+            &script,
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import sys\n",
+                "print('[colab] REQUIRED: Google Drive Authorization needed.')\n",
+                "print('Please visit:')\n",
+                "print('')\n",
+                "print('https://accounts.google.com/o/oauth2/v2/auth?drive=1')\n",
+                "print('')\n",
+                "sys.stdout.write('Press Enter after you have granted access... ')\n",
+                "sys.stdout.flush()\n",
+                "sys.stdin.readline()\n",
+                "print('[colab] Credentials propagated. Resuming mount...')\n",
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bridge = Arc::new(DriveAuthBridge::new(true));
+        let bridge_worker = Arc::clone(&bridge);
+        let script_path = script.clone();
+        let handle = std::thread::spawn(move || {
+            run_colab_drivemount_with_bridge(
+                &script_path,
+                None,
+                "test-session",
+                "/content/drive",
+                false,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                false,
+                &bridge_worker,
+            )
+        });
+
+        let started = Instant::now();
+        let prompt = loop {
+            if let Some(p) = bridge.pending() {
+                break p;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timed out waiting for Drive auth prompt"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(
+            prompt.url,
+            "https://accounts.google.com/o/oauth2/v2/auth?drive=1"
+        );
+        assert_eq!(prompt.session, "test-session");
+        assert!(bridge.respond(DriveAuthDecision::Continue));
+
+        let res = handle.join().unwrap();
+        assert!(res.is_ok(), "expected Ok, got: {res:?}");
+        assert!(bridge.pending().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_colab_drivemount_handles_user_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_colab");
+        fs::write(
+            &script,
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import sys\n",
+                "print('[colab] REQUIRED: Google Drive Authorization needed.')\n",
+                "print('Please visit:')\n",
+                "print('https://accounts.google.com/o/oauth2/v2/auth?drive=cancel')\n",
+                "sys.stdout.flush()\n",
+                "sys.stdin.readline()\n",
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bridge = Arc::new(DriveAuthBridge::new(true));
+        let bridge_worker = Arc::clone(&bridge);
+        let script_path = script.clone();
+        let handle = std::thread::spawn(move || {
+            run_colab_drivemount_with_bridge(
+                &script_path,
+                None,
+                "cancel-session",
+                "/content/drive",
+                false,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                false,
+                &bridge_worker,
+            )
+        });
+
+        let started = Instant::now();
+        while bridge.pending().is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timed out waiting for Drive auth prompt"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(bridge.respond(DriveAuthDecision::Cancel));
+        assert!(bridge.pending().is_none());
+
+        let res = handle.join().unwrap();
+        assert!(res.is_err());
+        assert!(bridge.pending().is_none());
     }
 }

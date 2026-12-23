@@ -369,6 +369,18 @@ impl Localizer {
         }
     }
 
+    pub fn pending_drive_auth(&self) -> Option<tools::DriveAuthPrompt> {
+        tools::pending_drive_auth()
+    }
+
+    pub fn confirm_drive_auth(&self) -> bool {
+        tools::confirm_drive_auth()
+    }
+
+    pub fn cancel_drive_auth(&self) -> bool {
+        tools::cancel_drive_auth()
+    }
+
     pub fn logout_colab(&self) -> Result<ToolsStatus> {
         self.cancel_colab_login();
         tools::logout_colab(&self.root)?;
