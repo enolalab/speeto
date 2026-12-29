@@ -273,6 +273,24 @@ impl LlmModelPreset {
             Self::Qwen25_7B => "Qwen 2.5 7B · Qwen/Qwen2.5-7B-Instruct",
         }
     }
+
+    pub const fn gguf_spec(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Gemma4_12B => ("unsloth/gemma-4-12b-it-GGUF", "gemma-4-12b-it-Q4_K_M.gguf"),
+            Self::Gemma4E4b => ("unsloth/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_K_M.gguf"),
+            Self::Qwen25_7B => (
+                "bartowski/Qwen2.5-7B-Instruct-GGUF",
+                "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+            ),
+        }
+    }
+
+    pub fn gguf_spec_for_repo(repo_id: &str) -> Option<(&'static str, &'static str)> {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.repo_id().eq_ignore_ascii_case(repo_id.trim()))
+            .map(Self::gguf_spec)
+    }
 }
 
 impl fmt::Display for LlmModelPreset {
@@ -534,6 +552,8 @@ pub struct Settings {
     pub scenario: Scenario,
     #[serde(default)]
     pub dub_voice: bool,
+    #[serde(default)]
+    pub rewrite_enabled: bool,
 }
 
 impl Settings {
@@ -559,6 +579,7 @@ impl Settings {
             simulated_consent: false,
             scenario: Scenario::Normal,
             dub_voice: false,
+            rewrite_enabled: false,
         }
     }
 }
@@ -639,6 +660,8 @@ pub struct BatchSettings {
     pub scenario: Scenario,
     #[serde(default)]
     pub dub_voice: bool,
+    #[serde(default)]
+    pub rewrite_enabled: bool,
 }
 
 pub const MAX_GLOSSARY_CHARS: usize = 12_000;

@@ -78,6 +78,7 @@ pub enum DraftField {
     Budget(String),
     Consent(bool),
     DubVoice(bool),
+    Rewrite(bool),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -150,6 +151,7 @@ impl Draft {
             DraftField::Budget(value) => self.budget = value,
             DraftField::Consent(value) => self.settings.simulated_consent = value,
             DraftField::DubVoice(value) => self.settings.dub_voice = value,
+            DraftField::Rewrite(value) => self.settings.rewrite_enabled = value,
         }
     }
 }
@@ -169,6 +171,7 @@ pub struct BatchDraft {
     pub consent: bool,
     pub scenario: Scenario,
     pub dub_voice: bool,
+    pub rewrite_enabled: bool,
     pub advanced: bool,
 }
 
@@ -188,6 +191,7 @@ impl BatchDraft {
             consent: false,
             scenario: Scenario::Normal,
             dub_voice: false,
+            rewrite_enabled: false,
             advanced: false,
         }
     }
@@ -220,6 +224,7 @@ impl BatchDraft {
             simulated_consent: self.consent,
             scenario: self.scenario,
             dub_voice: self.dub_voice,
+            rewrite_enabled: self.rewrite_enabled,
         })
     }
 
@@ -252,6 +257,10 @@ impl BatchDraft {
             DraftField::Consent(value) => self.consent = value,
             DraftField::DubVoice(value) => {
                 self.dub_voice = value;
+                self.consent = false;
+            }
+            DraftField::Rewrite(value) => {
+                self.rewrite_enabled = value;
                 self.consent = false;
             }
             DraftField::Title(_) | DraftField::Subtitle(_) => {}
@@ -367,7 +376,6 @@ pub enum Message {
     Resolved(bool),
     Play,
     PlayLoaded(String, Reply<Arc<Mutex<Option<Player>>>>),
-    Frame,
     Ended,
     PlaybackError(String),
     Seek(u32),
@@ -592,7 +600,7 @@ impl App {
                 Localizer::open(
                     dirs.data_local_dir().join("app.speeto.localizer"),
                     Box::<Ffmpeg>::default(),
-                    Box::new(SwitchableProvider::detect()),
+                    Box::new(SwitchableProvider::detect_without_token()),
                 )
                 .map(Arc::new)
                 .map_err(|error| match error {
@@ -676,16 +684,18 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let ticker = if self
+        let playing = self.player.as_ref().is_some_and(|player| !player.paused());
+        let background_active = self
             .jobs
             .iter()
             .any(|job| matches!(job.status, Status::Running | Status::Queued))
             || self.pending_job.is_some()
             || self.yt_active.is_some()
             || self.tools_busy.is_some()
-            || matches!(self.modal, Some(Modal::DriveAuth { .. }))
-            || self.player.as_ref().is_some_and(|player| !player.paused())
-        {
+            || matches!(self.modal, Some(Modal::DriveAuth { .. }));
+        let ticker = if playing {
+            time::every(Duration::from_millis(200)).map(|_| Message::Tick)
+        } else if background_active {
             time::every(Duration::from_millis(350)).map(|_| Message::Tick)
         } else {
             Subscription::none()
@@ -1755,11 +1765,6 @@ impl App {
                             self.tr_args("Không thể phát tệp nguồn. {0}", &[&self.tr(&error)]),
                         ),
                     }
-                }
-            }
-            Message::Frame => {
-                if let Some(player) = self.player.as_ref().filter(|player| !player.paused()) {
-                    self.position = player.position().unwrap_or(self.position);
                 }
             }
             Message::Ended => {

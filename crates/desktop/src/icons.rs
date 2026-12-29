@@ -44,6 +44,55 @@ pub enum Icon {
 }
 
 impl Icon {
+    const ALL: [Self; 38] = [
+        Self::Subtitles,
+        Self::FolderOpen,
+        Self::PlaylistPlay,
+        Self::MenuBook,
+        Self::Settings,
+        Self::HelpOutline,
+        Self::Add,
+        Self::Refresh,
+        Self::CheckCircle,
+        Self::Warning,
+        Self::PendingActions,
+        Self::Verified,
+        Self::Login,
+        Self::Logout,
+        Self::StopCircle,
+        Self::Memory,
+        Self::CloudDone,
+        Self::CloudOff,
+        Self::Bolt,
+        Self::Key,
+        Self::Download,
+        Self::PlayCircle,
+        Self::ArrowForward,
+        Self::Science,
+        Self::Cloud,
+        Self::RadioUnchecked,
+        Self::ArrowBack,
+        Self::Search,
+        Self::Flag,
+        Self::Sync,
+        Self::Trash,
+        Self::Edit,
+        Self::Lock,
+        Self::OpenInNew,
+        Self::Pause,
+        Self::ChevronRight,
+        Self::Link,
+        Self::Close,
+    ];
+
+    fn handle(self) -> svg::Handle {
+        static HANDLES: std::sync::OnceLock<[svg::Handle; Icon::ALL.len()]> =
+            std::sync::OnceLock::new();
+        let handles =
+            HANDLES.get_or_init(|| Self::ALL.map(|icon| svg::Handle::from_memory(icon.bytes())));
+        handles[self as usize].clone()
+    }
+
     const fn bytes(self) -> &'static [u8] {
         match self {
             Self::Subtitles => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 12h4"/><path d="M15 12h2"/><path d="M7 16h2"/><path d="M13 16h4"/></svg>"##,
@@ -89,9 +138,21 @@ impl Icon {
 }
 
 pub fn icon<'a, M: 'a>(kind: Icon, size: f32, tint: Color) -> Element<'a, M> {
-    svg(svg::Handle::from_memory(kind.bytes()))
+    svg(kind.handle())
         .width(size)
         .height(size)
         .style(move |_, _| svg::Style { color: Some(tint) })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Icon;
+
+    #[test]
+    fn icon_all_matches_variant_discriminants() {
+        for (index, icon) in Icon::ALL.iter().enumerate() {
+            assert_eq!(*icon as usize, index);
+        }
+    }
 }

@@ -490,6 +490,7 @@ fn batch_queue_runs_multiple_videos_sequentially_to_review() {
         simulated_consent: true,
         scenario: Scenario::Normal,
         dub_voice: false,
+        rewrite_enabled: false,
     };
 
     let queued = service

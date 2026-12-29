@@ -515,6 +515,27 @@ pub fn subtitle_cues_with_max(job: &Job, max_line: usize) -> Vec<SubtitleCue> {
     cues
 }
 
+pub fn active_subtitle_cue(job: &Job, position_ms: u64, max_line: usize) -> Option<SubtitleCue> {
+    let lang = job.settings.target_lang;
+    for segment in &job.segments {
+        if !(segment.start_ms..segment.end_ms).contains(&position_ms) {
+            continue;
+        }
+        let raw = segment
+            .edited_translation
+            .as_deref()
+            .unwrap_or(&segment.translation);
+        if let Some(cue) =
+            split_segment_cues_with_max(segment.start_ms, segment.end_ms, raw, lang, max_line)
+                .into_iter()
+                .find(|cue| (cue.start_ms..cue.end_ms).contains(&position_ms))
+        {
+            return Some(cue);
+        }
+    }
+    None
+}
+
 fn markdown(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1050,6 +1071,57 @@ mod tests {
         assert!(padded.contains("Alignment=2"));
         // Subtitles render after padding so they land inside the black bar.
         assert!(padded.find("pad=").unwrap() < padded.find("subtitles=").unwrap());
+    }
+
+    #[test]
+    fn active_subtitle_cue_matches_full_list_lookup() {
+        let mut job = crate::demo::project();
+        job.segments = vec![
+            crate::model::Segment {
+                id: "seg-1".into(),
+                start_ms: 1000,
+                end_ms: 9000,
+                source: "Source one".into(),
+                translation: "Chào mừng bạn đến với khóa học máy học căn bản trong chuyên đề này và nhiều điều thú vị khác nữa.".into(),
+                rewrite: String::new(),
+                addition: None,
+                edited_translation: None,
+                reviewed: false,
+            },
+            crate::model::Segment {
+                id: "seg-2".into(),
+                start_ms: 12_000,
+                end_ms: 15_000,
+                source: "Source two".into(),
+                translation: "Old translation".into(),
+                rewrite: String::new(),
+                addition: None,
+                edited_translation: Some("Bản dịch đã chỉnh sửa ngắn gọn.".into()),
+                reviewed: true,
+            },
+        ];
+        let max_line = 20;
+        let all = subtitle_cues_with_max(&job, max_line);
+        assert!(all.len() >= 3);
+        let mut probes = vec![
+            0, 999, 1000, 1500, 8999, 9000, 10_500, 11_999, 12_000, 14_999, 15_000,
+        ];
+        for cue in &all {
+            probes.push(cue.start_ms);
+            probes.push((cue.start_ms + cue.end_ms) / 2);
+            if cue.end_ms > 0 {
+                probes.push(cue.end_ms - 1);
+            }
+            probes.push(cue.end_ms);
+        }
+        for pos in probes {
+            let expected = all
+                .iter()
+                .find(|cue| (cue.start_ms..cue.end_ms).contains(&pos))
+                .cloned();
+            let actual = active_subtitle_cue(&job, pos, max_line);
+            assert_eq!(actual, expected, "mismatch at position {pos}ms");
+        }
     }
 
     #[test]

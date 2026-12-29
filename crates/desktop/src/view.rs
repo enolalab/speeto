@@ -403,7 +403,12 @@ fn notice<'a>(message: impl iced::widget::text::IntoFragment<'a>, error: bool) -
 }
 
 fn cover() -> image::Handle {
-    image::Handle::from_bytes(include_bytes!("../../../assets/orbit.webp").as_slice())
+    static COVER: std::sync::OnceLock<image::Handle> = std::sync::OnceLock::new();
+    COVER
+        .get_or_init(|| {
+            image::Handle::from_bytes(include_bytes!("../../../assets/orbit.webp").as_slice())
+        })
+        .clone()
 }
 
 fn rail(app: &App) -> Ui<'_> {
@@ -2592,6 +2597,15 @@ fn draft_form<'a>(app: &'a App, job: &'a Job, draft: &'a Draft) -> Ui<'a> {
                 .size(17)
                 .text_shaping(text::Shaping::Advanced)
                 .on_toggle(|value| Message::Field(DraftField::DubVoice(value))),
+            )
+            .push(
+                checkbox(
+                    app.tr("Tạo bản biên tập bài giảng (Rewrite — tốn thêm thời gian GPU)"),
+                    settings.rewrite_enabled,
+                )
+                .size(17)
+                .text_shaping(text::Shaping::Advanced)
+                .on_toggle(|value| Message::Field(DraftField::Rewrite(value))),
             );
         if settings.dub_voice && !matches!(settings.target_lang, Language::Vi | Language::En) {
             form = form.push(notice(
@@ -3152,7 +3166,6 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         if let Some(video) = app.player.as_ref().and_then(|player| player.video.as_ref()) {
             container(
                 VideoPlayer::new(video)
-                    .on_new_frame(Message::Frame)
                     .on_end_of_stream(Message::Ended)
                     .on_error(|error| Message::PlaybackError(error.to_string())),
             )
@@ -3243,9 +3256,11 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
             .into()
         };
     let video_with_caption: Ui<'a> = if app.captions && bar_h >= 1.0 {
-        let caption = localizer_core::export::subtitle_cues_with_max(job, app.max_line as usize)
-            .into_iter()
-            .find(|cue| (cue.start_ms..cue.end_ms).contains(&(app.position as u64)));
+        let caption = localizer_core::export::active_subtitle_cue(
+            job,
+            app.position as u64,
+            app.max_line as usize,
+        );
         let px = (app.font_size as f32 * media_h / 720.0)
             .round()
             .clamp(9.0, 30.0) as u16;
@@ -3260,9 +3275,11 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         .style(|_| painted(color!(0x000000), color!(0x000000), 0.0));
         column![media, bar].spacing(0).width(Fill).into()
     } else if app.captions {
-        let caption = localizer_core::export::subtitle_cues_with_max(job, app.max_line as usize)
-            .into_iter()
-            .find(|cue| (cue.start_ms..cue.end_ms).contains(&(app.position as u64)));
+        let caption = localizer_core::export::active_subtitle_cue(
+            job,
+            app.position as u64,
+            app.max_line as usize,
+        );
         if let Some(caption) = caption {
             stack![
                 media,
@@ -4151,6 +4168,15 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                 .size(16)
                 .text_shaping(text::Shaping::Advanced)
                 .on_toggle(|value| Message::BatchField(DraftField::DubVoice(value))),
+            );
+            body = body.push(
+                checkbox(
+                    app.tr("Tạo bản biên tập bài giảng (Rewrite — tốn thêm thời gian GPU)"),
+                    draft.rewrite_enabled,
+                )
+                .size(16)
+                .text_shaping(text::Shaping::Advanced)
+                .on_toggle(|value| Message::BatchField(DraftField::Rewrite(value))),
             );
 
             if draft.advanced {

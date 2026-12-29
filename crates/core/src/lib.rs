@@ -675,6 +675,7 @@ impl Localizer {
             record.job.settings.simulated_consent = true;
             record.job.settings.scenario = batch.scenario;
             record.job.settings.dub_voice = batch.dub_voice;
+            record.job.settings.rewrite_enabled = batch.rewrite_enabled;
             record.job.status = Status::Queued;
             record.job.message = Some("Đang chờ lượt trong hàng đợi batch…".into());
             record.queue_order = Some(next_order);
@@ -1359,12 +1360,17 @@ impl Localizer {
                         record.job.dubbed = true;
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     Self::take_elapsed(&mut record);
                     record.job.status = Status::Failed;
                     record.job.cleanup = Cleanup::Pending;
-                    record.job.message =
-                        Some("Provider trả về lỗi. Tiến độ trước đó đã được giữ lại.".into());
+                    let detail = error.to_string();
+                    let message = if detail.trim().is_empty() {
+                        "Provider trả về lỗi. Tiến độ trước đó đã được giữ lại.".to_string()
+                    } else {
+                        format!("Provider trả về lỗi: {detail} Tiến độ trước đó đã được giữ lại.")
+                    };
+                    record.job.message = Some(message);
                 }
             }
             Self::save(&db, &mut record)?;

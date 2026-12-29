@@ -835,6 +835,25 @@ pub fn inspect_drive(root: &Path, folder: &str) -> DriveStatus {
         }
     }
 
+    let mut gguf_ls = Command::new(&bin);
+    gguf_ls.arg("--config").arg(conf_path).args([
+        "lsf",
+        "--files-only",
+        &format!("{RCLONE_REMOTE_NAME}:{folder}/gguf"),
+    ]);
+    if let Ok(out) = run_command_timeout(&mut gguf_ls, Duration::from_secs(15), None) {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let name = line.trim();
+                if let Some(stem) = name.strip_suffix(".gguf") {
+                    if !stem.is_empty() && !status.cached_models.iter().any(|m| m == stem) {
+                        status.cached_models.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     status
 }
 
@@ -1083,23 +1102,22 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
         let _ = run_command_timeout(&mut up_tok, Duration::from_secs(60), None);
     }
 
-    let mut models: Vec<(&str, String)> = vec![(
+    let models: Vec<(&str, String)> = vec![(
         "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
         "whisper-large-v3-turbo".to_string(),
     )];
-    let primary_slug = llm_model
-        .rsplit('/')
-        .next()
-        .unwrap_or(llm_model)
-        .to_string();
-    models.push((llm_model, primary_slug));
-    if !models
+    let primary_gguf = crate::model::LlmModelPreset::gguf_spec_for_repo(llm_model)
+        .unwrap_or_else(|| crate::model::LlmModelPreset::Gemma4_12B.gguf_spec());
+    let mut gguf_files: Vec<(&str, &str)> = vec![primary_gguf];
+    let e4b_gguf = crate::model::LlmModelPreset::Gemma4E4b.gguf_spec();
+    if !gguf_files
         .iter()
-        .any(|(repo, _)| repo.eq_ignore_ascii_case("google/gemma-4-E4B-it"))
+        .any(|(repo, file)| repo.eq_ignore_ascii_case(e4b_gguf.0) && *file == e4b_gguf.1)
     {
-        models.push(("google/gemma-4-E4B-it", "gemma-4-E4B-it".to_string()));
+        gguf_files.push(e4b_gguf);
     }
     let models_json = serde_json::to_string(&models)?;
+    let gguf_json = serde_json::to_string(&gguf_files)?;
     let script = format!(
         concat!(
             "import json, os, shutil, subprocess, sys, threading\n",
@@ -1107,9 +1125,12 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
             "TMP = '/tmp/fw_warm'\n",
             "TOK = os.path.join(BASE, '.hf_token')\n",
             "DRIVE_MODELS = os.path.join('/content/drive/MyDrive', {folder:?}, 'models')\n",
+            "DRIVE_GGUF = os.path.join('/content/drive/MyDrive', {folder:?}, 'gguf')\n",
             "MODELS = json.loads({models_json:?})\n",
+            "GGUF_FILES = json.loads({gguf_json:?})\n",
             "os.makedirs(TMP, exist_ok=True)\n",
             "os.makedirs(DRIVE_MODELS, exist_ok=True)\n",
+            "os.makedirs(DRIVE_GGUF, exist_ok=True)\n",
             "_hb_stop = threading.Event()\n",
             "def _hb_loop():\n",
             "    while not _hb_stop.wait(20):\n",
@@ -1120,7 +1141,7 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
             "        os.environ['HF_TOKEN'] = open(TOK, encoding='utf-8').read().strip()\n",
             "    os.environ['HF_XET_HIGH_PERFORMANCE'] = '1'\n",
             "    subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-q', '-U', 'huggingface_hub'], check=True)\n",
-            "    from huggingface_hub import snapshot_download\n",
+            "    from huggingface_hub import hf_hub_download, snapshot_download\n",
             "    for repo_id, slug in MODELS:\n",
             "        drive_dst = os.path.join(DRIVE_MODELS, slug)\n",
             "        if os.path.isdir(drive_dst) and any(os.scandir(drive_dst)):\n",
@@ -1135,6 +1156,18 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
             "            shutil.rmtree(drive_dst, ignore_errors=True)\n",
             "        shutil.copytree(tmp_dst, drive_dst)\n",
             "        shutil.rmtree(tmp_dst, ignore_errors=True)\n",
+            "    for repo_id, filename in GGUF_FILES:\n",
+            "        drive_file = os.path.join(DRIVE_GGUF, filename)\n",
+            "        if os.path.isfile(drive_file) and os.path.getsize(drive_file) > 100 * 1024 * 1024:\n",
+            "            print(f'[fw:warmup] skip existing gguf {{filename}}', flush=True)\n",
+            "            continue\n",
+            "        print(f'[fw:warmup] downloading GGUF {{repo_id}}/{{filename}}...', flush=True)\n",
+            "        local_file = hf_hub_download(repo_id=repo_id, filename=filename, local_dir=TMP, token=os.environ.get('HF_TOKEN') or None)\n",
+            "        print(f'[fw:warmup] saving GGUF {{filename}} to Google Drive...', flush=True)\n",
+            "        part_file = drive_file + '.part'\n",
+            "        shutil.copyfile(local_file, part_file)\n",
+            "        os.replace(part_file, drive_file)\n",
+            "        os.remove(local_file)\n",
             "    print('[fw:warmup:done]', flush=True)\n",
             "finally:\n",
             "    _hb_stop.set()\n",
@@ -1144,6 +1177,7 @@ pub fn warm_drive_cache(root: &Path, folder: &str, llm_model: &str) -> Result<Dr
         ),
         folder = folder,
         models_json = models_json,
+        gguf_json = gguf_json,
     );
 
     let mut exec_cmd = Command::new(&colab_bin);

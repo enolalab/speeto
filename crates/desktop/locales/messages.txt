@@ -696,3 +696,4 @@ Chỉ cần cấp quyền một lần cho tài khoản Google Colab. Các lần 
 Bỏ qua|Skip|跳过|Ignorer|Omitir|スキップ|건너뛰기|Pular|Пропустить
 Tôi đã cấp quyền — Tiếp tục|I've granted access — Continue|我已授权 — 继续|J'ai autorisé — Continuer|Ya di permiso — Continuar|許可しました — 続行|권한 허용 완료 — 계속|Já autorizei — Continuar|Доступ разрешён — Продолжить
 Đang gắn Google Drive…|Mounting Google Drive…|正在挂载 Google Drive…|Montage de Google Drive…|Montando Google Drive…|Google Drive をマウント中…|Google Drive 마운트 중…|Montando Google Drive…|Подключение Google Drive…
+Tạo bản biên tập bài giảng (Rewrite — tốn thêm thời gian GPU)|Generate lecture script rewrite (extra GPU time)|生成讲义润色稿（增加 GPU 耗时）|Générer une réécriture du cours (temps GPU supplémentaire)|Generar reescritura del guion (tiempo GPU adicional)|講義台本のリライトを生成（GPU 時間が増加）|강의 대본 리라이트 생성 (추가 GPU 시간 소요)|Gerar reescrita da aula (tempo extra de GPU)|Создать переработанный сценарий лекции (доп. время GPU)

@@ -29,8 +29,8 @@ pub struct ColabConfig {
     pub exec_timeout_secs: u64,
 }
 
-impl Default for ColabConfig {
-    fn default() -> Self {
+impl ColabConfig {
+    pub fn from_env_without_token(binary: PathBuf) -> Self {
         let gpu_candidates = match std::env::var("SPEETO_COLAB_GPU") {
             Ok(value) if !value.trim().is_empty() => value
                 .split(',')
@@ -48,19 +48,29 @@ impl Default for ColabConfig {
         let exec_timeout_secs = env_non_empty("SPEETO_COLAB_TIMEOUT")
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|&secs| secs >= 60)
-            .unwrap_or(420);
+            .unwrap_or(1200);
         Self {
-            binary: find_colab_binary().unwrap_or_else(|| PathBuf::from("colab")),
+            binary,
             gpu_candidates,
             session_config: None,
             asr_model,
             llm_model,
-            hf_token: resolve_hf_token(),
+            hf_token: None,
             drive_dir,
             drive_enabled: false,
             drive_folder: DEFAULT_DRIVE_FOLDER.to_string(),
             rclone_config: None,
             exec_timeout_secs,
+        }
+    }
+}
+
+impl Default for ColabConfig {
+    fn default() -> Self {
+        let binary = find_colab_binary().unwrap_or_else(|| PathBuf::from("colab"));
+        Self {
+            hf_token: resolve_hf_token(),
+            ..Self::from_env_without_token(binary)
         }
     }
 }
@@ -260,6 +270,11 @@ impl ColabCli {
             } else if detail.contains("TooManyAssignmentsError") {
                 "Tài khoản Colab đang chạm giới hạn phiên đồng thời. Hãy đóng phiên cũ rồi thử lại."
                     .to_string()
+            } else if detail.contains("TimeoutError") || detail.contains("timed out") {
+                format!(
+                    "Bước xử lý trên Google Colab vượt quá thời gian chờ ({}s). Hãy thử lại hoặc chọn GPU mạnh hơn (L4).",
+                    self.config.exec_timeout_secs
+                )
             } else {
                 let last_line = detail
                     .lines()
@@ -321,10 +336,7 @@ impl ColabCli {
                 Ok((stdout, _)) if stdout.contains(&marker) => return Ok(stdout),
                 Ok((stdout, stderr)) => {
                     let transient = stdout.contains("Connection was lost")
-                        || stderr.contains("Connection was lost")
-                        || stdout.contains("TimeoutError")
-                        || stderr.contains("TimeoutError")
-                        || stderr.contains("timed out");
+                        || stderr.contains("Connection was lost");
                     if attempt == 0 && transient {
                         let _ = self.run_cli(
                             &["restart-kernel".into(), "-s".into(), session.into()],
@@ -343,10 +355,7 @@ impl ColabCli {
                     )));
                 }
                 Err(Error::Invalid(message))
-                    if attempt == 0
-                        && (message.contains("Connection was lost")
-                            || message.contains("TimeoutError")
-                            || message.contains("timed out")) =>
+                    if attempt == 0 && message.contains("Connection was lost") =>
                 {
                     let _ = self.run_cli(
                         &["restart-kernel".into(), "-s".into(), session.into()],
@@ -498,6 +507,7 @@ impl InferenceProvider for ColabCli {
                 }
 
                 let mut config_file = tempfile::NamedTempFile::new()?;
+                let gguf = crate::model::LlmModelPreset::gguf_spec_for_repo(&self.config.llm_model);
                 let payload = json!({
                     "jobId": request.run.job_id,
                     "title": request.settings.title,
@@ -515,6 +525,9 @@ impl InferenceProvider for ColabCli {
                     "source": request.source,
                     "asrModel": self.config.asr_model,
                     "llmModel": self.config.llm_model,
+                    "llmGgufRepo": gguf.map(|(repo, _)| repo),
+                    "llmGgufFile": gguf.map(|(_, file)| file),
+                    "rewriteEnabled": request.settings.rewrite_enabled,
                     "driveDir": effective_drive_dir,
                     "driveEnabled": self.config.drive_enabled,
                     "driveFolder": self.config.drive_folder,
@@ -542,8 +555,13 @@ impl InferenceProvider for ColabCli {
                 // and bitsandbytes when 4-bit NF4 quantization is needed (T4/L4).
                 let mut packages: Vec<String> = Vec::new();
                 if request.source.is_empty() {
-                    // This release still passes the metadata_errors argument removed in PyAV 19.
-                    packages.extend(["faster-whisper==1.2.1".into(), "av<19".into()]);
+                    // This release still passes the metadata_errors argument removed in PyAV 19,
+                    // and CTranslate2 needs libcublas.so.12 on Colab CUDA 13 images.
+                    packages.extend([
+                        "faster-whisper==1.2.1".into(),
+                        "av<19".into(),
+                        "nvidia-cublas-cu12".into(),
+                    ]);
                 }
                 if request.settings.source_lang == crate::model::SourceLanguage::Auto {
                     packages.push("langdetect==1.0.9".into());
@@ -722,12 +740,25 @@ pub struct SwitchableProvider {
 
 impl SwitchableProvider {
     pub fn detect() -> Self {
+        Self::detect_inner(true)
+    }
+
+    pub fn detect_without_token() -> Self {
+        Self::detect_inner(false)
+    }
+
+    fn detect_inner(resolve_token: bool) -> Self {
         let binary = find_colab_binary();
         let colab = binary.map(|path| {
-            ColabCli::new(ColabConfig {
-                binary: path,
-                ..ColabConfig::default()
-            })
+            let cfg = if resolve_token {
+                ColabConfig {
+                    binary: path,
+                    ..ColabConfig::default()
+                }
+            } else {
+                ColabConfig::from_env_without_token(path)
+            };
+            ColabCli::new(cfg)
         });
         let preferred = std::env::var("SPEETO_PROVIDER")
             .unwrap_or_default()
@@ -792,10 +823,7 @@ impl InferenceProvider for SwitchableProvider {
 
     fn reload_colab(&self, reload: ColabReload) {
         let next = find_colab_binary_in(reload.root.as_deref()).map(|binary| {
-            let mut cfg = ColabConfig {
-                binary,
-                ..ColabConfig::default()
-            };
+            let mut cfg = ColabConfig::from_env_without_token(binary);
             if let Some(gpus) = reload.gpu_candidates {
                 if !gpus.is_empty() {
                     cfg.gpu_candidates = gpus;
@@ -806,7 +834,7 @@ impl InferenceProvider for SwitchableProvider {
                     cfg.llm_model = model;
                 }
             }
-            cfg.hf_token = reload.hf_token.or_else(resolve_hf_token);
+            cfg.hf_token = reload.hf_token;
             if let Some(enabled) = reload.drive_enabled {
                 cfg.drive_enabled = enabled;
             }
