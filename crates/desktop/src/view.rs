@@ -649,6 +649,90 @@ fn youtube_bar<'a>(app: &'a App, title_text: &'a str, current: usize, total: usi
         .into()
 }
 
+fn batch_export_bar<'a>(app: &'a App, title_text: &'a str, current: usize, total: usize) -> Ui<'a> {
+    let total_f = total.max(1) as f32;
+    let wave = ((app.pulse as f32 * 0.4).sin() + 1.0) * 0.15;
+    let progress = ((current.saturating_sub(1) as f32) + 0.25 + wave).min(total_f);
+    let queued = app.export_queue_len();
+    let mut top = row![
+        badge(app.tr("⬇  Xuất MP4"), INFO, DARK_INFO),
+        column![
+            bold(title_text, 12, TEXT),
+            label(
+                app.tr_args(
+                    "Đang xuất MP4 {0} / {1} · Dải đen {2}% · Cỡ chữ {3} · Sub dài {4}",
+                    &[
+                        &current,
+                        &total,
+                        &app.pad_pct,
+                        &app.font_size,
+                        &app.max_line
+                    ]
+                ),
+                11,
+                MUTED
+            ),
+        ]
+        .spacing(2)
+        .width(Fill),
+        bold(format!("{current}/{total}"), 12, INFO).wrapping(text::Wrapping::None),
+    ]
+    .spacing(10)
+    .align_y(alignment::Vertical::Center);
+    if queued > 0 {
+        top = top.push(command(
+            app.tr("Dừng hàng đợi"),
+            Some(Message::CancelBatchExport),
+            Button::Secondary,
+        ));
+    }
+    let content = column![
+        top,
+        progress_bar(0.0..=total_f, progress)
+            .height(5)
+            .style(progress_style),
+    ]
+    .spacing(7);
+    container(content)
+        .width(Fill)
+        .padding([9, 24])
+        .style(|_| painted(PANEL, DARK_INFO, 0.0))
+        .into()
+}
+
+fn subtitle_style_controls<'a>(app: &'a App) -> Ui<'a> {
+    column![
+        row![
+            label(app.tr("Dải đen"), 11, MUTED).width(52),
+            slider(0..=30u32, app.pad_pct, Message::PadRatio)
+                .on_release(Message::SaveSubtitleStyle)
+                .step(1u32)
+                .width(Fill),
+            label(format!("{}%", app.pad_pct), 11, TEXT).width(40),
+            label(app.tr("Cỡ chữ"), 11, MUTED).width(48),
+            slider(12..=36u32, app.font_size, Message::FontSize)
+                .on_release(Message::SaveSubtitleStyle)
+                .step(1u32)
+                .width(Fill),
+            label(format!("{}", app.font_size), 11, TEXT).width(30),
+        ]
+        .spacing(6)
+        .align_y(alignment::Vertical::Center),
+        row![
+            label(app.tr("Sub dài"), 11, MUTED).width(52),
+            slider(16..=60u32, app.max_line, Message::MaxLine)
+                .on_release(Message::SaveSubtitleStyle)
+                .step(1u32)
+                .width(Fill),
+            label(format!("{}", app.max_line), 11, TEXT).width(40),
+        ]
+        .spacing(6)
+        .align_y(alignment::Vertical::Center),
+    ]
+    .spacing(4)
+    .into()
+}
+
 fn heading<'a>(name: &'a str, description: &'a str) -> Column<'a, Message> {
     column![bold(name, 35, TEXT), label(description, 12, MUTED)].spacing(6)
 }
@@ -680,6 +764,7 @@ fn project_matches_filter(job: &Job, filter: ProjectFilter) -> bool {
 
 fn projects_page(app: &App) -> Ui<'_> {
     let eligible_count = app.batch_eligible_jobs().len();
+    let export_eligible_count = app.batch_export_eligible_jobs().len();
     let mut top_actions = row![heading(
         app.tr("Dự án"),
         app.tr("Mở tác vụ đã lưu, nhập nhiều video hoặc dán danh sách phát YouTube.")
@@ -687,6 +772,14 @@ fn projects_page(app: &App) -> Ui<'_> {
     .width(Fill)]
     .spacing(9)
     .align_y(alignment::Vertical::Center);
+    if export_eligible_count > 0 {
+        top_actions = top_actions.push(command_icon(
+            Icon::Download,
+            app.tr_args("Xuất MP4 hàng loạt ({0})", &[&export_eligible_count]),
+            (!app.busy && app.export_active.is_none()).then_some(Message::OpenBatchExport),
+            Button::Secondary,
+        ));
+    }
     if eligible_count > 0 {
         top_actions = top_actions.push(command_icon(
             Icon::PlaylistPlay,
@@ -836,6 +929,14 @@ fn projects_page(app: &App) -> Ui<'_> {
                 app.tr("Bỏ khỏi hàng đợi"),
                 (!app.busy).then_some(Message::DequeueJob(job.id.clone())),
                 Button::Secondary,
+            ));
+        }
+        if app.can_retry(job) {
+            header = header.push(command_icon(
+                Icon::Refresh,
+                app.tr("Thử lại"),
+                (!app.busy).then_some(Message::Retry(job.id.clone())),
+                Button::Primary,
             ));
         }
         if app.can_delete(job) {
@@ -1096,6 +1197,14 @@ fn queue_page(app: &App) -> Ui<'_> {
             .width(Fill),]
             .spacing(10)
             .align_y(alignment::Vertical::Center);
+            if app.can_retry(job) {
+                row_ui = row_ui.push(command_icon(
+                    Icon::Refresh,
+                    app.tr("Thử lại"),
+                    (!app.busy).then_some(Message::Retry(job.id.clone())),
+                    Button::Primary,
+                ));
+            }
             if app.can_delete(job) {
                 row_ui = row_ui.push(command_icon(
                     Icon::Trash,
@@ -3019,7 +3128,7 @@ fn processing<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
         );
     }
     if let Some(message) = &job.message {
-        details = details.push(notice(app.tr(message), false));
+        details = details.push(notice(app.tr(message), job.status == Status::Failed));
     }
     let can_control = !app.busy && !pending;
     let mut controls = row![Space::with_width(Fill)].spacing(8);
@@ -3038,6 +3147,17 @@ fn processing<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
             app.tr("Bỏ khỏi hàng đợi"),
             can_control.then_some(Message::DequeueJob(job.id.clone())),
             Button::Secondary,
+        ));
+    } else if job.status == Status::Failed && job.prepared {
+        controls = controls.push(command_icon(
+            Icon::Refresh,
+            if pending {
+                app.tr("Đang thử lại…")
+            } else {
+                app.tr("Thử lại")
+            },
+            can_control.then_some(Message::Act(Action::Resume)),
+            Button::Primary,
         ));
     } else if matches!(job.status, Status::Interrupted | Status::Paused) {
         controls = controls.push(command(
@@ -3153,15 +3273,33 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
             .clamp(235.0, 505.0)
     };
     let mut frame: Column<'a, Message> = column![].width(Fill).spacing(4);
-    // Burn-in preview trick: shrink the picture to free a black bar below it
-    // and draw the active subtitle there, exactly like the exported MP4.
-    // At 0% the captions overlay the picture instead.
-    let bar_h = if app.captions {
-        (height * app.pad_pct as f32 / 100.0).clamp(0.0, height - 60.0)
+    // Match exported MP4 geometry exactly: total_h = media_h * (1 + pad_ratio),
+    // and scale subtitle size/margins against the 720p reference frame height.
+    let pad_ratio = if app.captions && app.pad_pct > 0 {
+        app.pad_pct as f32 / 100.0
     } else {
         0.0
     };
-    let media_h = (height - bar_h).max(60.0);
+    let media_h = (height / (1.0 + pad_ratio)).max(60.0);
+    let bar_h = if pad_ratio > 0.0 {
+        (height - media_h).max(0.0)
+    } else {
+        0.0
+    };
+    let aspect = app
+        .player
+        .as_ref()
+        .and_then(|player| player.video.as_ref())
+        .map(|video| {
+            let (w, h) = video.size();
+            if w > 0 && h > 0 {
+                w as f32 / h as f32
+            } else {
+                16.0 / 9.0
+            }
+        })
+        .unwrap_or(16.0 / 9.0);
+    let frame_w = media_h * aspect;
     let media: Ui<'a> =
         if let Some(video) = app.player.as_ref().and_then(|player| player.video.as_ref()) {
             container(
@@ -3261,18 +3399,23 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
             app.position as u64,
             app.max_line as usize,
         );
-        let px = (app.font_size as f32 * media_h / 720.0)
-            .round()
-            .clamp(9.0, 30.0) as u16;
+        let px = (app.font_size as f32 * media_h / 720.0).round().max(8.0) as u16;
+        let pad_x = (32.0 * media_h / 720.0).round() as u16;
         let bar = container(
-            label(caption.map(|cue| cue.text).unwrap_or_default(), px, TEXT)
-                .align_x(alignment::Horizontal::Center),
+            container(
+                label(caption.map(|cue| cue.text).unwrap_or_default(), px, TEXT)
+                    .align_x(alignment::Horizontal::Center),
+            )
+            .width(Fill)
+            .max_width(frame_w)
+            .height(bar_h)
+            .padding([0, pad_x])
+            .center_x(Fill)
+            .center_y(bar_h)
+            .style(|_| painted(color!(0x000000), color!(0x000000), 0.0)),
         )
         .width(Fill)
-        .height(bar_h)
-        .center_x(Fill)
-        .center_y(bar_h)
-        .style(|_| painted(color!(0x000000), color!(0x000000), 0.0));
+        .center_x(Fill);
         column![media, bar].spacing(0).width(Fill).into()
     } else if app.captions {
         let caption = localizer_core::export::active_subtitle_cue(
@@ -3281,18 +3424,35 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
             app.max_line as usize,
         );
         if let Some(caption) = caption {
+            let px = (app.font_size as f32 * media_h / 720.0).round().max(8.0) as u16;
+            let pad_x = (32.0 * media_h / 720.0).round();
+            let margin_v = (24.0 * media_h / 720.0).round();
             stack![
                 media,
                 container(
-                    container(label(caption.text, 13, TEXT).align_x(alignment::Horizontal::Center))
-                        .padding([7, 13])
-                        .max_width(685)
-                        .style(|_| painted(color!(0x14171e), LINE, 6.0))
+                    container(label(caption.text, px, TEXT).align_x(alignment::Horizontal::Center))
+                        .padding([2, 8])
+                        .max_width((frame_w - 2.0 * pad_x).max(120.0))
+                        .style(|_| container::Style {
+                            background: Some(Color::from_rgba8(0, 0, 0, 0.55).into()),
+                            border: Border {
+                                radius: 4.0.into(),
+                                ..Default::default()
+                            },
+                            text_color: Some(TEXT),
+                            ..Default::default()
+                        })
                 )
+                .width(Fill)
                 .height(height)
                 .center_x(Fill)
                 .align_y(alignment::Vertical::Bottom)
-                .padding(10)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: pad_x,
+                    bottom: margin_v,
+                    left: pad_x,
+                })
             ]
             .into()
         } else {
@@ -3305,31 +3465,14 @@ fn player<'a>(app: &'a App, job: &'a Job) -> Ui<'a> {
     if app.captions {
         frame = frame.push(
             column![
-                row![
-                    label(app.tr("Dải đen"), 11, MUTED).width(52),
-                    slider(0..=30u32, app.pad_pct, Message::PadRatio)
-                        .step(1u32)
-                        .width(Fill),
-                    label(format!("{}%", app.pad_pct), 11, TEXT).width(40),
-                    label(app.tr("Cỡ chữ"), 11, MUTED).width(48),
-                    slider(12..=36u32, app.font_size, Message::FontSize)
-                        .step(1u32)
-                        .width(Fill),
-                    label(format!("{}", app.font_size), 11, TEXT).width(30),
-                ]
-                .spacing(6)
-                .align_y(alignment::Vertical::Center),
-                row![
-                    label(app.tr("Sub dài"), 11, MUTED).width(52),
-                    slider(16..=60u32, app.max_line, Message::MaxLine)
-                        .step(1u32)
-                        .width(Fill),
-                    label(format!("{}", app.max_line), 11, TEXT).width(40),
-                ]
-                .spacing(6)
-                .align_y(alignment::Vertical::Center),
+                subtitle_style_controls(app),
+                label(
+                    app.tr("Áp dụng chung cho toàn bộ batch và xuất MP4."),
+                    10,
+                    SUBTLE
+                ),
             ]
-            .spacing(4),
+            .spacing(3),
         );
     }
     let playing = app.player.as_ref().is_some_and(|player| !player.paused());
@@ -4178,6 +4321,16 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                 .text_shaping(text::Shaping::Advanced)
                 .on_toggle(|value| Message::BatchField(DraftField::Rewrite(value))),
             );
+            body = body.push(
+                card(
+                    column![
+                        bold(app.tr("Phụ đề & Dải đen dùng chung cho cả batch"), 12, TEXT),
+                        subtitle_style_controls(app),
+                    ]
+                    .spacing(8),
+                )
+                .padding(10),
+            );
 
             if draft.advanced {
                 body = body.push(field(
@@ -4430,6 +4583,12 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                     11,
                     MUTED
                 ),
+                subtitle_style_controls(app),
+                label(
+                    app.tr("Áp dụng chung cho toàn bộ batch và xuất MP4."),
+                    10,
+                    SUBTLE
+                ),
             ]
             .spacing(8);
             if let Some(job) = app.job() {
@@ -4469,6 +4628,98 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
             (
                 app.tr("Xuất kết quả"),
                 app.tr("Chọn định dạng và kiểm tra nội dung trước khi lưu."),
+                body.into(),
+            )
+        }
+        Modal::BatchExport { selected_ids } => {
+            let eligible = app.batch_export_eligible_jobs();
+            let total = eligible.len();
+            let selected_count = selected_ids.len();
+            let all_selected = selected_count == total && total > 0;
+            let mut list = column![].spacing(6).width(Fill);
+            for job in eligible {
+                let checked = selected_ids.contains(&job.id);
+                let id = job.id.clone();
+                let dub_label = if job.dubbed {
+                    pill(app.tr("✓ Đã có giọng lồng"), ACCENT, DARK_GREEN)
+                } else {
+                    pill(language_pair(app, &job.settings), INFO, DARK_INFO)
+                };
+                list = list.push(
+                    card(
+                        row![
+                            checkbox(job.settings.title.clone(), checked)
+                                .size(16)
+                                .text_size(12)
+                                .text_shaping(text::Shaping::Advanced)
+                                .on_toggle(move |_| Message::ToggleBatchExportJob(id.clone()))
+                                .width(Fill),
+                            label(clock(job.media.duration_ms), 11, MUTED)
+                                .wrapping(text::Wrapping::None),
+                            dub_label,
+                        ]
+                        .spacing(8)
+                        .align_y(alignment::Vertical::Center),
+                    )
+                    .padding([7, 10]),
+                );
+            }
+            let body = column![
+                row![
+                    title(
+                        app.tr("Chọn video cần xuất MP4"),
+                        app.tr_args(
+                            "Đã chọn {0} / {1} video · tự động dùng giọng lồng nếu có",
+                            &[&selected_count, &total]
+                        )
+                    )
+                    .width(Fill),
+                    action(
+                        if all_selected {
+                            app.tr("Bỏ chọn tất cả")
+                        } else {
+                            app.tr("Chọn tất cả")
+                        },
+                        Message::ToggleAllBatchExportJobs,
+                        Button::Flat
+                    ),
+                ]
+                .align_y(alignment::Vertical::Center),
+                scrolled(list).width(Fill).height(Length::Fixed(185.0)),
+                horizontal_rule(1),
+                card(
+                    column![
+                        bold(app.tr("Phụ đề & Dải đen áp dụng cho toàn bộ batch"), 12, TEXT),
+                        subtitle_style_controls(app),
+                        label(
+                            app.tr("Áp dụng chung cho toàn bộ batch và xuất MP4."),
+                            10,
+                            SUBTLE
+                        ),
+                    ]
+                    .spacing(8),
+                )
+                .padding(10),
+                row![
+                    Space::with_width(Fill),
+                    command(
+                        app.tr("Đóng"),
+                        (!app.busy).then_some(Message::Close),
+                        Button::Secondary
+                    ),
+                    command(
+                        app.tr_args("↓  Chọn thư mục & Xuất MP4 ({0})", &[&selected_count]),
+                        (selected_count > 0 && !app.busy && app.export_active.is_none())
+                            .then_some(Message::StartBatchExport),
+                        Button::Primary
+                    )
+                ]
+                .spacing(8),
+            ]
+            .spacing(12);
+            (
+                app.tr("Xuất MP4 hàng loạt"),
+                app.tr("Chọn các video đã xử lý xong để xuất file MP4 với chung cấu hình phụ đề và dải đen."),
                 body.into(),
             )
         }
@@ -4963,6 +5214,7 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal) -> Ui<'a> {
                 modal,
                 Modal::Editor { .. }
                     | Modal::Export { .. }
+                    | Modal::BatchExport { .. }
                     | Modal::Import { .. }
                     | Modal::Batch(_)
                     | Modal::ColabLogin { .. }
@@ -5030,6 +5282,9 @@ pub fn render(app: &App) -> Ui<'_> {
     let mut main = column![topbar(app)].width(Fill);
     if let Some((title_text, current, total)) = &app.yt_active {
         main = main.push(youtube_bar(app, title_text, *current, *total));
+    }
+    if let Some((title_text, current, total)) = &app.export_active {
+        main = main.push(batch_export_bar(app, title_text, *current, *total));
     }
     if let Some(running) = app.running_job().filter(|running| {
         app.page != Page::Detail || app.selected.as_deref() != Some(running.id.as_str())

@@ -220,19 +220,33 @@ impl Localizer {
 
     pub fn prefs(&self) -> Prefs {
         let path = self.root.join("prefs.json");
-        fs::read_to_string(path)
+        let mut prefs: Prefs = fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        prefs.pad_pct = prefs.pad_pct.min(30);
+        prefs.font_size = prefs.font_size.clamp(12, 36);
+        prefs.max_line = prefs.max_line.clamp(16, 60);
+        prefs
     }
 
-    pub fn save_prefs(&self, prefs: Prefs) -> Result<Prefs> {
+    pub fn save_prefs(&self, mut prefs: Prefs) -> Result<Prefs> {
+        prefs.pad_pct = prefs.pad_pct.min(30);
+        prefs.font_size = prefs.font_size.clamp(12, 36);
+        prefs.max_line = prefs.max_line.clamp(16, 60);
+        let previous = self.prefs();
+        let provider_changed = previous.colab_gpu != prefs.colab_gpu
+            || previous.llm_model != prefs.llm_model
+            || previous.drive_enabled != prefs.drive_enabled
+            || previous.drive_folder != prefs.drive_folder;
         let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer_pretty(temp.as_file_mut(), &prefs)?;
         temp.as_file().sync_all()?;
         temp.persist(self.root.join("prefs.json"))
             .map_err(|error| error.error)?;
-        self.sync_provider_prefs(&prefs);
+        if provider_changed {
+            self.sync_provider_prefs(&prefs);
+        }
         Ok(prefs)
     }
 
@@ -293,6 +307,7 @@ impl Localizer {
         tools::connect_google_drive(&self.root, &prefs.drive_folder)?;
         prefs.drive_enabled = true;
         let saved = self.save_prefs(prefs)?;
+        self.sync_provider_prefs(&saved);
         let status = tools::inspect_tools(&self.root, &saved.drive_folder);
         Ok((saved, status))
     }
@@ -991,7 +1006,10 @@ impl Localizer {
                 Action::Start | Action::Resume
                     if (action == Action::Start && status == Status::Draft)
                         || (action == Action::Resume
-                            && matches!(status, Status::Paused | Status::Interrupted)
+                            && matches!(
+                                status,
+                                Status::Paused | Status::Interrupted | Status::Failed
+                            )
                             && record.job.cleanup != Cleanup::Pending) =>
                 {
                     Self::can_run(&db, &record)?;
@@ -1099,16 +1117,25 @@ impl Localizer {
                         true
                     } else {
                         record.starting = false;
-                        if start_result.is_ok() {
-                            record.job.message = None;
-                        } else {
-                            Self::take_elapsed(&mut record);
-                            record.job.status = Status::Failed;
-                            record.job.cleanup = Cleanup::Pending;
-                            record.job.message = Some(
-                                "Không thể bắt đầu phiên. Hãy xác minh phiên trước khi thử lại."
-                                    .into(),
-                            );
+                        match start_result {
+                            Ok(()) => {
+                                record.job.message = None;
+                            }
+                            Err(error) => {
+                                Self::take_elapsed(&mut record);
+                                record.job.status = Status::Failed;
+                                record.job.cleanup = Cleanup::Pending;
+                                let detail = error.to_string();
+                                let message = if detail.trim().is_empty() {
+                                    "Không thể bắt đầu phiên. Hãy xác minh phiên trước khi thử lại."
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "Không thể bắt đầu phiên: {detail} Hãy xác minh phiên trước khi thử lại."
+                                    )
+                                };
+                                record.job.message = Some(message);
+                            }
                         }
                         Self::save(&db, &mut record)?;
                         return Ok(record.job);
@@ -1187,9 +1214,17 @@ impl Localizer {
                 let (_, mut record) = Self::load(&db, id)?;
                 if confirmed && record.job.cleanup == Cleanup::Pending {
                     record.job.cleanup = Cleanup::Stopped;
-                    record.job.message = Some("Đã xác nhận phiên đã dừng.".into());
                     if record.job.status == Status::Cancelling {
                         record.job.status = Status::Cancelled;
+                        record.job.message = Some("Đã xác nhận phiên đã dừng.".into());
+                    } else if record.job.status != Status::Failed
+                        || record
+                            .job
+                            .message
+                            .as_deref()
+                            .is_none_or(|message| message.trim().is_empty())
+                    {
+                        record.job.message = Some("Đã xác nhận phiên đã dừng.".into());
                     }
                     Self::save(&db, &mut record)?;
                 }

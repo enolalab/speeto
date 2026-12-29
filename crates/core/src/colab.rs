@@ -3,11 +3,13 @@ use crate::provider::{Batch, BatchRequest, InferenceProvider, MockColab, RunId};
 use crate::{Error, Result};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 const WORKER_SCRIPT: &str = include_str!("colab_worker.py");
 const DEFAULT_ASR_MODEL: &str = "large-v3-turbo";
@@ -172,9 +174,51 @@ pub fn find_colab_binary() -> Option<PathBuf> {
     find_colab_binary_in(None)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RestoredCheckpoints {
+    asr: bool,
+    translate: bool,
+    qa: bool,
+    rewrite: bool,
+    dub: bool,
+}
+
+fn parse_restored_checkpoints(output: &str) -> RestoredCheckpoints {
+    let mut restored = RestoredCheckpoints::default();
+    if let Some(line) = output.lines().find(|line| line.contains("[fw:restored]")) {
+        restored.asr = line.contains("asr=1");
+        restored.translate = line.contains("translate=1");
+        restored.qa = line.contains("qa=1");
+        restored.rewrite = line.contains("rewrite=1");
+        restored.dub = line.contains("dub=1");
+    }
+    restored
+}
+
+fn missing_prerequisite_stages(
+    checkpoint: usize,
+    restored: RestoredCheckpoints,
+) -> Vec<&'static str> {
+    let mut stages = Vec::new();
+    if checkpoint >= 2 && !restored.asr {
+        stages.push("asr");
+    }
+    if checkpoint >= 3 && !restored.translate {
+        stages.push("translate");
+    }
+    if checkpoint >= 4 && !restored.qa {
+        stages.push("qa");
+    }
+    if checkpoint >= 5 && !restored.rewrite {
+        stages.push("rewrite");
+    }
+    stages
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ColabCli {
     config: ColabConfig,
+    prepared_sessions: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -186,7 +230,10 @@ struct WorkerResult {
 
 impl ColabCli {
     pub fn new(config: ColabConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            prepared_sessions: Arc::default(),
+        }
     }
 
     fn verbose() -> bool {
@@ -204,14 +251,21 @@ impl ColabCli {
         format!("fw-{suffix}")
     }
 
-    fn remote_dir(job_id: &str) -> String {
+    fn sanitized_job_key(job_id: &str) -> String {
         let clean: String = job_id
             .chars()
             .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
             .take(48)
             .collect();
-        let suffix = if clean.is_empty() { "job" } else { &clean };
-        format!("/content/speeto/{suffix}")
+        if clean.is_empty() {
+            "job".into()
+        } else {
+            clean
+        }
+    }
+
+    fn remote_dir(job_id: &str) -> String {
+        format!("/content/speeto/{}", Self::sanitized_job_key(job_id))
     }
 
     fn run_cli(
@@ -370,6 +424,262 @@ impl ColabCli {
             "Không thể hoàn tất bước Colab '{stage}' sau khi kết nối lại kernel."
         )))
     }
+
+    fn prepare_workspace(
+        &self,
+        session: &str,
+        remote_dir: &str,
+        request: &BatchRequest<'_>,
+        resuming: bool,
+    ) -> Result<RestoredCheckpoints> {
+        let folder = {
+            let trimmed = self.config.drive_folder.trim().trim_matches('/');
+            if trimmed.is_empty() {
+                "Speeto"
+            } else {
+                trimmed
+            }
+        };
+        let effective_drive_dir = env_non_empty("SPEETO_DRIVE_DIR")
+            .unwrap_or_else(|| format!("/content/drive/MyDrive/{folder}"));
+        if self.config.drive_enabled {
+            if let Err(err) = crate::tools::run_colab_drivemount(
+                &self.config.binary,
+                self.config.session_config.as_deref(),
+                session,
+                "/content/drive",
+                false,
+                std::time::Duration::from_secs(120),
+            ) {
+                if Self::verbose() {
+                    eprintln!(
+                        "[colab:drive] drivemount skipped ({err}); falling back to Hugging Face."
+                    );
+                }
+            }
+        }
+        let drive_root = effective_drive_dir.trim_end_matches('/');
+        let wheels_dir = format!("{drive_root}/wheels");
+        let drive_job_dir = format!(
+            "{drive_root}/jobs/{}",
+            Self::sanitized_job_key(request.run.job_id)
+        );
+        let resuming_py = if resuming { "True" } else { "False" };
+        let probe_script = format!(
+            concat!(
+                "import os, re, shutil, torch\n",
+                "remote_dir = {remote_dir:?}\n",
+                "drive_job_dir = {drive_job_dir:?}\n",
+                "os.makedirs(remote_dir, exist_ok=True)\n",
+                "if {resuming_py} and os.path.isdir(drive_job_dir):\n",
+                "    for _fw_name in ('step1_asr.json', 'step2_translate.json', 'step3_qa.json', 'step4_rewrite.json', 'dubbed.wav'):\n",
+                "        _fw_src = os.path.join(drive_job_dir, _fw_name)\n",
+                "        _fw_dst = os.path.join(remote_dir, _fw_name)\n",
+                "        if os.path.isfile(_fw_src) and not os.path.isfile(_fw_dst):\n",
+                "            try:\n",
+                "                shutil.copy2(_fw_src, _fw_dst)\n",
+                "            except Exception:\n",
+                "                pass\n",
+                "vram = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0\n",
+                "tf_ok = False\n",
+                "try:\n",
+                "    import transformers\n",
+                "    parts = [int(x) for x in re.findall(r'\\d+', transformers.__version__)[:3]]\n",
+                "    parts += [0] * (3 - len(parts))\n",
+                "    tf_ok = tuple(parts) >= (5, 10, 1)\n",
+                "except Exception:\n",
+                "    tf_ok = False\n",
+                "has_wheels = os.path.isdir({wheels_dir:?})\n",
+                "def _fw_has(name):\n",
+                "    return int(os.path.isfile(os.path.join(remote_dir, name)))\n",
+                "print(f'[fw:gpu] vram={{vram:.1f}}GiB need_bnb={{int(vram < 32.0)}} need_tf={{int(not tf_ok)}} has_wheels={{int(has_wheels)}}')\n",
+                "print(f'[fw:restored] asr={{_fw_has(\"step1_asr.json\")}} translate={{_fw_has(\"step2_translate.json\")}} qa={{_fw_has(\"step3_qa.json\")}} rewrite={{_fw_has(\"step4_rewrite.json\")}} dub={{_fw_has(\"dubbed.wav\")}}')\n",
+            ),
+            remote_dir = remote_dir,
+            drive_job_dir = drive_job_dir,
+            resuming_py = resuming_py,
+            wheels_dir = wheels_dir,
+        );
+        let (probe_out, _) = self.run_cli(
+            &[
+                "exec".into(),
+                "-s".into(),
+                session.to_string(),
+                "--timeout".into(),
+                "60".into(),
+            ],
+            Some(&probe_script),
+            &[],
+        )?;
+        let restored = parse_restored_checkpoints(&probe_out);
+        if Self::verbose() && resuming {
+            eprintln!(
+                "[colab:resume] Restored checkpoints from Drive/VM: asr={} translate={} qa={} rewrite={} dub={}",
+                restored.asr, restored.translate, restored.qa, restored.rewrite, restored.dub
+            );
+        }
+        let is_gemma4 = self
+            .config
+            .llm_model
+            .to_ascii_lowercase()
+            .contains("gemma-4")
+            || self
+                .config
+                .llm_model
+                .to_ascii_lowercase()
+                .contains("gemma4");
+        let need_bnb = probe_out.contains("need_bnb=1");
+        let need_tf = is_gemma4 && probe_out.contains("need_tf=1");
+        let has_wheels = probe_out.contains("has_wheels=1");
+        let effective_wheels_dir = wheels_dir;
+
+        if !resuming || !restored.asr {
+            self.upload_file(
+                session,
+                request.audio_artifact,
+                &format!("{remote_dir}/audio.flac"),
+            )?;
+        }
+
+        if let Some(token) = &self.config.hf_token {
+            let mut token_file = tempfile::NamedTempFile::new()?;
+            token_file.write_all(token.as_bytes())?;
+            token_file.as_file().sync_all()?;
+            self.upload_file(
+                session,
+                token_file.path(),
+                &format!("{remote_dir}/.hf_token"),
+            )?;
+        }
+
+        let mut config_file = tempfile::NamedTempFile::new()?;
+        let gguf = crate::model::LlmModelPreset::gguf_spec_for_repo(&self.config.llm_model);
+        let payload = json!({
+            "jobId": request.run.job_id,
+            "title": request.settings.title,
+            "domain": request.settings.domain,
+            "audience": request.settings.audience,
+            "sourceLang": request.settings.source_lang,
+            "targetLang": request.settings.target_lang,
+            "sourceIso": request.settings.source_lang.whisper_code(),
+            "targetIso": request.settings.target_lang.iso_code(),
+            "sourceName": request.settings.source_lang.english_name(),
+            "targetName": request.settings.target_lang.english_name(),
+            "profile": request.settings.profile,
+            "glossary": request.settings.glossary,
+            "durationMs": request.duration_ms,
+            "source": request.source,
+            "asrModel": self.config.asr_model,
+            "llmModel": self.config.llm_model,
+            "llmGgufRepo": gguf.map(|(repo, _)| repo),
+            "llmGgufFile": gguf.map(|(_, file)| file),
+            "rewriteEnabled": request.settings.rewrite_enabled,
+            "driveDir": effective_drive_dir,
+            "driveEnabled": self.config.drive_enabled,
+            "driveFolder": self.config.drive_folder,
+            "rcloneRemote": crate::tools::RCLONE_REMOTE_NAME,
+        });
+        serde_json::to_writer_pretty(config_file.as_file_mut(), &payload)?;
+        config_file.as_file().sync_all()?;
+        self.upload_file(
+            session,
+            config_file.path(),
+            &format!("{remote_dir}/config.json"),
+        )?;
+
+        let mut worker_file = tempfile::NamedTempFile::new()?;
+        worker_file.write_all(WORKER_SCRIPT.as_bytes())?;
+        worker_file.as_file().sync_all()?;
+        self.upload_file(
+            session,
+            worker_file.path(),
+            &format!("{remote_dir}/worker.py"),
+        )?;
+
+        // Install faster-whisper (Silero VAD + word timestamps for exact speech-onset sync),
+        // transformers>=5.10.1 + accelerate for Gemma 4,
+        // and bitsandbytes when 4-bit NF4 quantization is needed (T4/L4).
+        let need_asr = !resuming || !restored.asr;
+        let need_llm = !resuming || !restored.translate || !restored.qa || !restored.rewrite;
+        let need_tts = request.settings.dub_voice && (!resuming || !restored.dub);
+        let mut packages: Vec<String> = Vec::new();
+        if need_asr && request.source.is_empty() {
+            // This release still passes the metadata_errors argument removed in PyAV 19,
+            // and CTranslate2 needs libcublas.so.12 on Colab CUDA 13 images.
+            packages.extend([
+                "faster-whisper==1.2.1".into(),
+                "av<19".into(),
+                "nvidia-cublas-cu12".into(),
+            ]);
+        }
+        if need_asr && request.settings.source_lang == crate::model::SourceLanguage::Auto {
+            packages.push("langdetect==1.0.9".into());
+        }
+        if need_tts {
+            packages.extend(["vieneu".into(), "soundfile".into()]);
+        }
+        if need_llm && need_tf {
+            packages.extend(["transformers>=5.10.1".into(), "accelerate".into()]);
+        }
+        if need_llm && need_bnb {
+            packages.push("bitsandbytes".into());
+        }
+        let require_tf = need_llm && need_tf;
+        if !packages.is_empty() {
+            if has_wheels {
+                let pkg_json = serde_json::to_string(&packages)?;
+                let install_script = format!(
+                    concat!(
+                        "import json, shutil, subprocess, sys\n",
+                        "pkgs = json.loads({pkg_json:?})\n",
+                        "wheels = {wheels_dir:?}\n",
+                        "if shutil.which('uv'):\n",
+                        "    cmd = ['uv', 'pip', 'install', '--system', '--find-links', wheels] + pkgs\n",
+                        "else:\n",
+                        "    cmd = [sys.executable, '-m', 'pip', 'install', '-q', '--find-links', wheels] + pkgs\n",
+                        "subprocess.run(cmd, check=True)\n",
+                        "print('[fw:install] Installed packages using Drive wheelhouse.')\n",
+                    ),
+                    pkg_json = pkg_json,
+                    wheels_dir = effective_wheels_dir,
+                );
+                if let Err(err) = self.run_cli(
+                    &[
+                        "exec".into(),
+                        "-s".into(),
+                        session.to_string(),
+                        "--timeout".into(),
+                        "240".into(),
+                    ],
+                    Some(&install_script),
+                    &[],
+                ) {
+                    if Self::verbose() {
+                        eprintln!(
+                            "[colab:install] Drive wheelhouse install failed ({err}); falling back to colab install..."
+                        );
+                    }
+                    let mut args = vec!["install".into(), "-s".into(), session.to_string()];
+                    args.extend(packages);
+                    let res = self.run_cli(&args, None, &[]);
+                    if require_tf {
+                        res?;
+                    }
+                }
+            } else {
+                let mut args = vec!["install".into(), "-s".into(), session.to_string()];
+                args.extend(packages);
+                let res = self.run_cli(&args, None, &[]);
+                if require_tf {
+                    res?;
+                }
+            }
+        }
+        if let Ok(mut set) = self.prepared_sessions.lock() {
+            set.insert(session.to_string());
+        }
+        Ok(restored)
+    }
 }
 
 impl InferenceProvider for ColabCli {
@@ -415,216 +725,28 @@ impl InferenceProvider for ColabCli {
     fn next_batch(&self, request: BatchRequest<'_>) -> Result<Batch> {
         let session = Self::session_name(&request.run);
         let remote_dir = Self::remote_dir(request.run.job_id);
-        match request.checkpoint {
-            0 => {
-                let folder = {
-                    let trimmed = self.config.drive_folder.trim().trim_matches('/');
-                    if trimmed.is_empty() {
-                        "Speeto"
-                    } else {
-                        trimmed
-                    }
-                };
-                let effective_drive_dir = env_non_empty("SPEETO_DRIVE_DIR")
-                    .unwrap_or_else(|| format!("/content/drive/MyDrive/{folder}"));
-                if self.config.drive_enabled {
-                    if let Err(err) = crate::tools::run_colab_drivemount(
-                        &self.config.binary,
-                        self.config.session_config.as_deref(),
-                        &session,
-                        "/content/drive",
-                        false,
-                        std::time::Duration::from_secs(120),
-                    ) {
-                        if Self::verbose() {
-                            eprintln!(
-                                "[colab:drive] drivemount skipped ({err}); falling back to Hugging Face."
-                            );
-                        }
-                    }
-                }
-                let wheels_dir = format!("{}/wheels", effective_drive_dir.trim_end_matches('/'));
-                let probe_script = format!(
-                    concat!(
-                        "import os, re, torch\n",
-                        "os.makedirs({remote_dir:?}, exist_ok=True)\n",
-                        "vram = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0\n",
-                        "tf_ok = False\n",
-                        "try:\n",
-                        "    import transformers\n",
-                        "    parts = [int(x) for x in re.findall(r'\\d+', transformers.__version__)[:3]]\n",
-                        "    parts += [0] * (3 - len(parts))\n",
-                        "    tf_ok = tuple(parts) >= (5, 10, 1)\n",
-                        "except Exception:\n",
-                        "    tf_ok = False\n",
-                        "has_wheels = os.path.isdir({wheels_dir:?})\n",
-                        "print(f'[fw:gpu] vram={{vram:.1f}}GiB need_bnb={{int(vram < 32.0)}} need_tf={{int(not tf_ok)}} has_wheels={{int(has_wheels)}}')\n",
-                    ),
-                    remote_dir = remote_dir,
-                    wheels_dir = wheels_dir,
-                );
-                let (probe_out, _) = self.run_cli(
-                    &[
-                        "exec".into(),
-                        "-s".into(),
-                        session.clone(),
-                        "--timeout".into(),
-                        "60".into(),
-                    ],
-                    Some(&probe_script),
-                    &[],
-                )?;
-                let is_gemma4 = self
-                    .config
-                    .llm_model
-                    .to_ascii_lowercase()
-                    .contains("gemma-4")
-                    || self
-                        .config
-                        .llm_model
-                        .to_ascii_lowercase()
-                        .contains("gemma4");
-                let need_bnb = probe_out.contains("need_bnb=1");
-                let need_tf = is_gemma4 && probe_out.contains("need_tf=1");
-                let has_wheels = probe_out.contains("has_wheels=1");
-                let effective_wheels_dir = wheels_dir;
+        let checkpoint = request.checkpoint;
+        if checkpoint == 0 {
+            self.prepare_workspace(&session, &remote_dir, &request, false)?;
+            return Ok(Batch::Checkpoint);
+        }
 
-                self.upload_file(
-                    &session,
-                    request.audio_artifact,
-                    &format!("{remote_dir}/audio.flac"),
-                )?;
-
-                if let Some(token) = &self.config.hf_token {
-                    let mut token_file = tempfile::NamedTempFile::new()?;
-                    token_file.write_all(token.as_bytes())?;
-                    token_file.as_file().sync_all()?;
-                    self.upload_file(
-                        &session,
-                        token_file.path(),
-                        &format!("{remote_dir}/.hf_token"),
-                    )?;
-                }
-
-                let mut config_file = tempfile::NamedTempFile::new()?;
-                let gguf = crate::model::LlmModelPreset::gguf_spec_for_repo(&self.config.llm_model);
-                let payload = json!({
-                    "jobId": request.run.job_id,
-                    "title": request.settings.title,
-                    "domain": request.settings.domain,
-                    "audience": request.settings.audience,
-                    "sourceLang": request.settings.source_lang,
-                    "targetLang": request.settings.target_lang,
-                    "sourceIso": request.settings.source_lang.whisper_code(),
-                    "targetIso": request.settings.target_lang.iso_code(),
-                    "sourceName": request.settings.source_lang.english_name(),
-                    "targetName": request.settings.target_lang.english_name(),
-                    "profile": request.settings.profile,
-                    "glossary": request.settings.glossary,
-                    "durationMs": request.duration_ms,
-                    "source": request.source,
-                    "asrModel": self.config.asr_model,
-                    "llmModel": self.config.llm_model,
-                    "llmGgufRepo": gguf.map(|(repo, _)| repo),
-                    "llmGgufFile": gguf.map(|(_, file)| file),
-                    "rewriteEnabled": request.settings.rewrite_enabled,
-                    "driveDir": effective_drive_dir,
-                    "driveEnabled": self.config.drive_enabled,
-                    "driveFolder": self.config.drive_folder,
-                    "rcloneRemote": crate::tools::RCLONE_REMOTE_NAME,
-                });
-                serde_json::to_writer_pretty(config_file.as_file_mut(), &payload)?;
-                config_file.as_file().sync_all()?;
-                self.upload_file(
-                    &session,
-                    config_file.path(),
-                    &format!("{remote_dir}/config.json"),
-                )?;
-
-                let mut worker_file = tempfile::NamedTempFile::new()?;
-                worker_file.write_all(WORKER_SCRIPT.as_bytes())?;
-                worker_file.as_file().sync_all()?;
-                self.upload_file(
-                    &session,
-                    worker_file.path(),
-                    &format!("{remote_dir}/worker.py"),
-                )?;
-
-                // Install faster-whisper (Silero VAD + word timestamps for exact speech-onset sync),
-                // transformers>=5.10.1 + accelerate for Gemma 4,
-                // and bitsandbytes when 4-bit NF4 quantization is needed (T4/L4).
-                let mut packages: Vec<String> = Vec::new();
-                if request.source.is_empty() {
-                    // This release still passes the metadata_errors argument removed in PyAV 19,
-                    // and CTranslate2 needs libcublas.so.12 on Colab CUDA 13 images.
-                    packages.extend([
-                        "faster-whisper==1.2.1".into(),
-                        "av<19".into(),
-                        "nvidia-cublas-cu12".into(),
-                    ]);
-                }
-                if request.settings.source_lang == crate::model::SourceLanguage::Auto {
-                    packages.push("langdetect==1.0.9".into());
-                }
-                if request.settings.dub_voice {
-                    packages.extend(["vieneu".into(), "soundfile".into()]);
-                }
-                if need_tf {
-                    packages.extend(["transformers>=5.10.1".into(), "accelerate".into()]);
-                }
-                if need_bnb {
-                    packages.push("bitsandbytes".into());
-                }
-                if !packages.is_empty() {
-                    if has_wheels {
-                        let pkg_json = serde_json::to_string(&packages)?;
-                        let install_script = format!(
-                            concat!(
-                                "import json, shutil, subprocess, sys\n",
-                                "pkgs = json.loads({pkg_json:?})\n",
-                                "wheels = {wheels_dir:?}\n",
-                                "if shutil.which('uv'):\n",
-                                "    cmd = ['uv', 'pip', 'install', '--system', '--find-links', wheels] + pkgs\n",
-                                "else:\n",
-                                "    cmd = [sys.executable, '-m', 'pip', 'install', '-q', '--find-links', wheels] + pkgs\n",
-                                "subprocess.run(cmd, check=True)\n",
-                                "print('[fw:install] Installed packages using Drive wheelhouse.')\n",
-                            ),
-                            pkg_json = pkg_json,
-                            wheels_dir = effective_wheels_dir,
-                        );
-                        if let Err(err) = self.run_cli(
-                            &[
-                                "exec".into(),
-                                "-s".into(),
-                                session.clone(),
-                                "--timeout".into(),
-                                "240".into(),
-                            ],
-                            Some(&install_script),
-                            &[],
-                        ) {
-                            if Self::verbose() {
-                                eprintln!("[colab:install] Drive wheelhouse install failed ({err}); falling back to colab install...");
-                            }
-                            let mut args = vec!["install".into(), "-s".into(), session];
-                            args.extend(packages);
-                            let res = self.run_cli(&args, None, &[]);
-                            if need_tf {
-                                res?;
-                            }
-                        }
-                    } else {
-                        let mut args = vec!["install".into(), "-s".into(), session];
-                        args.extend(packages);
-                        let res = self.run_cli(&args, None, &[]);
-                        if need_tf {
-                            res?;
-                        }
-                    }
-                }
-                Ok(Batch::Checkpoint)
+        let already_prepared = self
+            .prepared_sessions
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&session));
+        let dub_restored = if !already_prepared {
+            let restored = self.prepare_workspace(&session, &remote_dir, &request, true)?;
+            for stage in missing_prerequisite_stages(checkpoint, restored) {
+                self.exec_stage(&session, &remote_dir, stage)?;
             }
+            restored.dub
+        } else {
+            false
+        };
+
+        match checkpoint {
             1 => {
                 self.exec_stage(&session, &remote_dir, "asr")?;
                 Ok(Batch::Checkpoint)
@@ -652,7 +774,9 @@ impl InferenceProvider for ColabCli {
                                 .into(),
                         ));
                     }
-                    self.exec_stage(&session, &remote_dir, "tts")?;
+                    if !dub_restored {
+                        self.exec_stage(&session, &remote_dir, "tts")?;
+                    }
                     let dir = tempfile::tempdir()?.keep();
                     let local_dub = dir.join("dubbed.wav");
                     self.run_cli(
@@ -710,6 +834,9 @@ impl InferenceProvider for ColabCli {
 
     fn stop(&self, run: RunId<'_>) -> Result<bool> {
         let session = Self::session_name(&run);
+        if let Ok(mut set) = self.prepared_sessions.lock() {
+            set.remove(&session);
+        }
         match self.run_cli(&["stop".into(), "-s".into(), session], None, &[]) {
             Ok(_) => Ok(true),
             Err(Error::Invalid(message))
@@ -888,5 +1015,82 @@ impl InferenceProvider for SwitchableProvider {
         } else {
             self.mock.reconcile(run)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{missing_prerequisite_stages, parse_restored_checkpoints, RestoredCheckpoints};
+
+    #[test]
+    fn parse_restored_checkpoints_handles_full_partial_and_missing() {
+        let full = "[fw:gpu] vram=14.6GiB need_bnb=1 need_tf=0 has_wheels=0\n[fw:restored] asr=1 translate=1 qa=1 rewrite=1 dub=1\n";
+        assert_eq!(
+            parse_restored_checkpoints(full),
+            RestoredCheckpoints {
+                asr: true,
+                translate: true,
+                qa: true,
+                rewrite: true,
+                dub: true,
+            }
+        );
+
+        let partial = "[fw:restored] asr=1 translate=1 qa=0 rewrite=0 dub=0";
+        assert_eq!(
+            parse_restored_checkpoints(partial),
+            RestoredCheckpoints {
+                asr: true,
+                translate: true,
+                qa: false,
+                rewrite: false,
+                dub: false,
+            }
+        );
+
+        assert_eq!(
+            parse_restored_checkpoints("[fw:gpu] vram=14.6GiB"),
+            RestoredCheckpoints::default()
+        );
+    }
+
+    #[test]
+    fn missing_prerequisite_stages_replays_only_absent_stages() {
+        let none = RestoredCheckpoints::default();
+        assert!(missing_prerequisite_stages(1, none).is_empty());
+        assert_eq!(missing_prerequisite_stages(2, none), vec!["asr"]);
+        assert_eq!(
+            missing_prerequisite_stages(3, none),
+            vec!["asr", "translate"]
+        );
+        assert_eq!(
+            missing_prerequisite_stages(4, none),
+            vec!["asr", "translate", "qa"]
+        );
+        assert_eq!(
+            missing_prerequisite_stages(5, none),
+            vec!["asr", "translate", "qa", "rewrite"]
+        );
+
+        let partial = RestoredCheckpoints {
+            asr: true,
+            translate: true,
+            qa: false,
+            rewrite: false,
+            dub: false,
+        };
+        assert_eq!(
+            missing_prerequisite_stages(5, partial),
+            vec!["qa", "rewrite"]
+        );
+
+        let all_json = RestoredCheckpoints {
+            asr: true,
+            translate: true,
+            qa: true,
+            rewrite: true,
+            dub: false,
+        };
+        assert!(missing_prerequisite_stages(5, all_json).is_empty());
     }
 }

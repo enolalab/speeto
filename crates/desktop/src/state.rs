@@ -292,6 +292,9 @@ pub enum Modal {
         format: ExportFormat,
         preview: Option<ExportPreview>,
     },
+    BatchExport {
+        selected_ids: Vec<String>,
+    },
     GlossaryForm {
         id: Option<String>,
         name: String,
@@ -331,6 +334,7 @@ pub enum Message {
     DefaultLlmModel(LlmModelPreset),
     Go(Page),
     Open(String),
+    Retry(String),
     Search(String),
     ProjectFilter(ProjectFilter),
     ReviewSearch(String),
@@ -396,8 +400,16 @@ pub enum Message {
     PadRatio(u32),
     FontSize(u32),
     MaxLine(u32),
+    SaveSubtitleStyle,
     ExportVideo,
     VideoExported(Reply<Option<PathBuf>>),
+    OpenBatchExport,
+    ToggleBatchExportJob(String),
+    ToggleAllBatchExportJobs,
+    StartBatchExport,
+    BatchExportFolderPicked(Reply<Option<PathBuf>>),
+    BatchExportItemDone(String, usize, usize, Reply<PathBuf>),
+    CancelBatchExport,
     Help,
     Cancel,
     RequestDelete(String),
@@ -506,6 +518,11 @@ pub struct App {
     yt_queue: VecDeque<(YoutubeItem, usize, usize)>,
     pub yt_active: Option<(String, usize, usize)>,
     yt_imported: usize,
+    export_queue: VecDeque<(String, String, usize, usize)>,
+    pub export_active: Option<(String, usize, usize)>,
+    export_dir: Option<PathBuf>,
+    export_done: usize,
+    export_errors: Vec<String>,
     pub glossaries: Vec<Glossary>,
     pub selected_glossary: Option<String>,
     pub term_source: String,
@@ -632,6 +649,9 @@ impl App {
             })
             .unwrap_or_else(Task::none);
         let drive_folder_input = prefs.drive_folder.clone();
+        let pad_pct = prefs.pad_pct.min(30);
+        let font_size = prefs.font_size.clamp(12, 36);
+        let max_line = prefs.max_line.clamp(16, 60);
         (
             Self {
                 loading: service.is_some(),
@@ -652,9 +672,9 @@ impl App {
                 player: None,
                 position: 0,
                 captions: false,
-                pad_pct: 15,
-                font_size: 20,
-                max_line: 42,
+                pad_pct,
+                font_size,
+                max_line,
                 fullscreen: false,
                 size: Size::new(1440.0, 960.0),
                 id: None,
@@ -668,6 +688,11 @@ impl App {
                 yt_queue: VecDeque::new(),
                 yt_active: None,
                 yt_imported: 0,
+                export_queue: VecDeque::new(),
+                export_active: None,
+                export_dir: None,
+                export_done: 0,
+                export_errors: Vec::new(),
                 glossaries: Vec::new(),
                 selected_glossary: None,
                 term_source: String::new(),
@@ -691,6 +716,7 @@ impl App {
             .any(|job| matches!(job.status, Status::Running | Status::Queued))
             || self.pending_job.is_some()
             || self.yt_active.is_some()
+            || self.export_active.is_some()
             || self.tools_busy.is_some()
             || matches!(self.modal, Some(Modal::DriveAuth { .. }));
         let ticker = if playing {
@@ -727,6 +753,13 @@ impl App {
             && !matches!(job.cleanup, Cleanup::Active | Cleanup::Pending)
     }
 
+    pub fn can_retry(&self, job: &Job) -> bool {
+        job.status == Status::Failed
+            && job.prepared
+            && job.cleanup != Cleanup::Pending
+            && !self.is_job_pending(&job.id)
+    }
+
     pub fn queued_count(&self) -> usize {
         self.jobs
             .iter()
@@ -746,6 +779,91 @@ impl App {
                     && !matches!(job.cleanup, Cleanup::Active | Cleanup::Pending)
             })
             .collect()
+    }
+
+    pub fn batch_export_eligible_jobs(&self) -> Vec<&Job> {
+        self.jobs
+            .iter()
+            .filter(|job| {
+                matches!(job.status, Status::Review | Status::Completed)
+                    && job.media.video
+                    && !job.segments.is_empty()
+            })
+            .collect()
+    }
+
+    pub fn export_queue_len(&self) -> usize {
+        self.export_queue.len()
+    }
+
+    fn persist_subtitle_style(&mut self) {
+        if self.prefs.pad_pct == self.pad_pct
+            && self.prefs.font_size == self.font_size
+            && self.prefs.max_line == self.max_line
+        {
+            if let Some(service) = &self.service {
+                let current = service.prefs();
+                if current.pad_pct == self.pad_pct
+                    && current.font_size == self.font_size
+                    && current.max_line == self.max_line
+                {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        self.save_prefs(Prefs {
+            pad_pct: self.pad_pct,
+            font_size: self.font_size,
+            max_line: self.max_line,
+            ..self.prefs.clone()
+        });
+    }
+
+    fn start_next_batch_export(&mut self) -> Task<Message> {
+        let Some((id, title, idx, total)) = self.export_queue.pop_front() else {
+            self.export_active = None;
+            self.export_dir = None;
+            let done = self.export_done;
+            let errors = std::mem::take(&mut self.export_errors);
+            self.export_done = 0;
+            if errors.is_empty() {
+                if done > 0 {
+                    self.success(
+                        &self.tr_args("Đã xuất xong {0} video MP4 vào thư mục đã chọn.", &[&done]),
+                    );
+                }
+            } else {
+                let total_attempted = done + errors.len();
+                let first_err = errors[0].clone();
+                self.error(self.tr_args(
+                    "Đã xuất {0}/{1} video MP4 ({2} lỗi): {3}",
+                    &[&done, &total_attempted, &errors.len(), &first_err],
+                ));
+            }
+            return Task::none();
+        };
+        let (Some(service), Some(folder)) = (self.service.clone(), self.export_dir.clone()) else {
+            self.export_active = None;
+            self.export_dir = None;
+            self.export_queue.clear();
+            return Task::none();
+        };
+        self.export_active = Some((title.clone(), idx, total));
+        let (pad_pct, font_size, max_line) = (self.pad_pct, self.font_size, self.max_line as usize);
+        background(
+            move || {
+                result(service.export_video(
+                    &id,
+                    &folder,
+                    f64::from(pad_pct) / 100.0,
+                    font_size,
+                    max_line,
+                ))
+            },
+            move |reply| Message::BatchExportItemDone(title.clone(), idx, total, reply),
+        )
     }
 
     fn import_modal() -> Modal {
@@ -841,10 +959,6 @@ impl App {
         });
         self.segment = segment.map(|seg| seg.id.clone());
         self.position = segment.map(|seg| seg.start_ms as u32).unwrap_or_default();
-        self.max_line = job
-            .as_ref()
-            .map(|job| job.settings.target_lang.max_line_chars() as u32)
-            .unwrap_or(42);
     }
 
     pub fn selected_glossary(&self) -> Option<&Glossary> {
@@ -1073,6 +1187,18 @@ impl App {
                 self.pick(id);
             }
             Message::Open(_) => {}
+            Message::Retry(id) if !self.busy => {
+                if self
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == id && self.can_retry(job))
+                {
+                    self.notice = None;
+                    self.pick(id);
+                    return self.action(Action::Resume);
+                }
+            }
+            Message::Retry(_) => {}
             Message::Search(text) => self.search = text,
             Message::ProjectFilter(filter) => self.project_filter = filter,
             Message::ReviewSearch(text) => self.review_search = text,
@@ -1339,6 +1465,7 @@ impl App {
                     },
                     _ => return Task::none(),
                 };
+                self.persist_subtitle_style();
                 self.busy = true;
                 self.notice = None;
                 return background(
@@ -1609,10 +1736,15 @@ impl App {
                     }
                 }
                 if self.pending_job.is_some()
+                    || self.yt_active.is_some()
+                    || self.export_active.is_some()
                     || self.jobs.iter().any(|job| job.status == Status::Running)
                 {
                     self.pulse = self.pulse.wrapping_add(1);
-                    if self.step_started_at.is_none() {
+                    if self.step_started_at.is_none()
+                        && (self.pending_job.is_some()
+                            || self.jobs.iter().any(|job| job.status == Status::Running))
+                    {
                         self.step_started_at = Some(Instant::now());
                     }
                 }
@@ -1906,12 +2038,131 @@ impl App {
             }
             Message::PadRatio(pad_pct) => {
                 self.pad_pct = pad_pct.min(30);
+                self.prefs.pad_pct = self.pad_pct;
             }
             Message::FontSize(font_size) => {
                 self.font_size = font_size.clamp(12, 36);
+                self.prefs.font_size = self.font_size;
             }
             Message::MaxLine(max_line) => {
                 self.max_line = max_line.clamp(16, 60);
+                self.prefs.max_line = self.max_line;
+            }
+            Message::SaveSubtitleStyle => {
+                self.save_prefs(Prefs {
+                    pad_pct: self.pad_pct,
+                    font_size: self.font_size,
+                    max_line: self.max_line,
+                    ..self.prefs.clone()
+                });
+                if let Some(Modal::Export { format, .. }) = self.modal {
+                    return self.preview(format);
+                }
+            }
+            Message::OpenBatchExport
+                if !self.busy && self.modal.is_none() && self.export_active.is_none() =>
+            {
+                let ids: Vec<String> = self
+                    .batch_export_eligible_jobs()
+                    .into_iter()
+                    .map(|job| job.id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    self.error("Chưa có video nào hoàn tất để xuất MP4 hàng loạt.".into());
+                    return Task::none();
+                }
+                self.notice = None;
+                self.modal = Some(Modal::BatchExport { selected_ids: ids });
+            }
+            Message::OpenBatchExport => {}
+            Message::ToggleBatchExportJob(id) => {
+                if let Some(Modal::BatchExport { selected_ids }) = &mut self.modal {
+                    if let Some(pos) = selected_ids.iter().position(|item| item == &id) {
+                        selected_ids.remove(pos);
+                    } else {
+                        selected_ids.push(id);
+                    }
+                }
+            }
+            Message::ToggleAllBatchExportJobs => {
+                let eligible: Vec<String> = self
+                    .batch_export_eligible_jobs()
+                    .into_iter()
+                    .map(|job| job.id.clone())
+                    .collect();
+                if let Some(Modal::BatchExport { selected_ids }) = &mut self.modal {
+                    if selected_ids.len() == eligible.len() && !eligible.is_empty() {
+                        selected_ids.clear();
+                    } else {
+                        *selected_ids = eligible;
+                    }
+                }
+            }
+            Message::StartBatchExport if !self.busy && self.export_active.is_none() => {
+                let has_selected = matches!(
+                    &self.modal,
+                    Some(Modal::BatchExport { selected_ids }) if !selected_ids.is_empty()
+                );
+                if !has_selected {
+                    self.error("Vui lòng chọn ít nhất 1 video để xuất MP4.".into());
+                    return Task::none();
+                }
+                self.persist_subtitle_style();
+                self.busy = true;
+                return background(
+                    || Ok(rfd::FileDialog::new().pick_folder()),
+                    Message::BatchExportFolderPicked,
+                );
+            }
+            Message::StartBatchExport => {}
+            Message::BatchExportFolderPicked(reply) => {
+                self.busy = false;
+                match reply {
+                    Ok(Some(folder)) => {
+                        let selected = match &self.modal {
+                            Some(Modal::BatchExport { selected_ids }) => selected_ids.clone(),
+                            _ => return Task::none(),
+                        };
+                        let targets: Vec<(String, String)> = self
+                            .batch_export_eligible_jobs()
+                            .into_iter()
+                            .filter(|job| selected.contains(&job.id))
+                            .map(|job| (job.id.clone(), job.settings.title.clone()))
+                            .collect();
+                        if targets.is_empty() {
+                            self.error("Chưa có video nào hoàn tất để xuất MP4 hàng loạt.".into());
+                            return Task::none();
+                        }
+                        self.modal = None;
+                        let total = targets.len();
+                        self.export_queue = targets
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (id, title))| (id, title, idx + 1, total))
+                            .collect();
+                        self.export_dir = Some(folder);
+                        self.export_done = 0;
+                        self.export_errors.clear();
+                        return self.start_next_batch_export();
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.error(error),
+                }
+            }
+            Message::BatchExportItemDone(title, _idx, _total, reply) => {
+                match reply {
+                    Ok(_) => {
+                        self.export_done += 1;
+                    }
+                    Err(error) => {
+                        self.export_errors.push(format!("{title}: {error}"));
+                    }
+                }
+                return self.start_next_batch_export();
+            }
+            Message::CancelBatchExport => {
+                self.export_queue.clear();
+                self.success("Đã dừng hàng đợi xuất MP4 (video hiện tại vẫn sẽ hoàn tất).");
             }
             Message::ExportVideo => {
                 if !matches!(&self.modal, Some(Modal::Export { .. })) {
@@ -2931,6 +3182,11 @@ mod tests {
             yt_queue: VecDeque::new(),
             yt_active: None,
             yt_imported: 0,
+            export_queue: VecDeque::new(),
+            export_active: None,
+            export_dir: None,
+            export_done: 0,
+            export_errors: Vec::new(),
             glossaries: Vec::new(),
             selected_glossary: None,
             term_source: String::new(),
@@ -3044,6 +3300,11 @@ mod tests {
             yt_queue: VecDeque::new(),
             yt_active: None,
             yt_imported: 0,
+            export_queue: VecDeque::new(),
+            export_active: None,
+            export_dir: None,
+            export_done: 0,
+            export_errors: Vec::new(),
             glossaries: vec![shared],
             selected_glossary: Some("gls-1".into()),
             term_source: String::new(),
@@ -3132,6 +3393,11 @@ mod tests {
             yt_queue: VecDeque::new(),
             yt_active: None,
             yt_imported: 0,
+            export_queue: VecDeque::new(),
+            export_active: None,
+            export_dir: None,
+            export_done: 0,
+            export_errors: Vec::new(),
             glossaries: Vec::new(),
             selected_glossary: None,
             term_source: String::new(),
@@ -3218,6 +3484,11 @@ mod tests {
             yt_queue: VecDeque::new(),
             yt_active: None,
             yt_imported: 0,
+            export_queue: VecDeque::new(),
+            export_active: None,
+            export_dir: None,
+            export_done: 0,
+            export_errors: Vec::new(),
             glossaries: Vec::new(),
             selected_glossary: None,
             term_source: String::new(),
@@ -3280,5 +3551,258 @@ mod tests {
         assert_eq!(app.project_filter, ProjectFilter::All);
         let _ = app.update(Message::ProjectFilter(ProjectFilter::NeedsReview));
         assert_eq!(app.project_filter, ProjectFilter::NeedsReview);
+    }
+
+    #[test]
+    fn retry_opens_detail_and_resumes_failed_job() {
+        let dir = std::env::temp_dir().join(format!(
+            "speeto-retry-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let service = Arc::new(
+            Localizer::open(
+                dir.clone(),
+                Box::new(Ffmpeg::default()),
+                Box::new(localizer_core::provider::MockColab),
+            )
+            .unwrap(),
+        );
+        let mut failed_job = demo::project();
+        failed_job.id = "job-failed".into();
+        failed_job.status = Status::Failed;
+        failed_job.prepared = true;
+        failed_job.cleanup = Cleanup::Pending;
+        failed_job.completed_steps = 4;
+
+        let mut unprepared_job = demo::project();
+        unprepared_job.id = "job-unprepared".into();
+        unprepared_job.status = Status::Failed;
+        unprepared_job.prepared = false;
+        unprepared_job.cleanup = Cleanup::Stopped;
+
+        let mut draft_job = demo::project();
+        draft_job.id = "job-draft".into();
+        draft_job.status = Status::Draft;
+        draft_job.prepared = true;
+        draft_job.cleanup = Cleanup::Idle;
+
+        let mut app = App {
+            service: Some(service),
+            prefs: Prefs::default(),
+            jobs: vec![failed_job, unprepared_job, draft_job],
+            health: None,
+            loading: false,
+            notice: Some(("old notice".into(), true)),
+            page: Page::Projects,
+            selected: None,
+            search: String::new(),
+            review_search: String::new(),
+            draft: None,
+            layer: Layer::Translation,
+            segment: None,
+            resolved: false,
+            modal: None,
+            player: None,
+            position: 0,
+            captions: false,
+            pad_pct: 15,
+            font_size: 20,
+            max_line: 42,
+            fullscreen: false,
+            size: Size::new(1440.0, 960.0),
+            id: None,
+            busy: false,
+            pending_job: None,
+            pulse: 0,
+            step_started_at: None,
+            loading_player: false,
+            polling: false,
+            nav_open: false,
+            yt_queue: VecDeque::new(),
+            yt_active: None,
+            yt_imported: 0,
+            export_queue: VecDeque::new(),
+            export_active: None,
+            export_dir: None,
+            export_done: 0,
+            export_errors: Vec::new(),
+            glossaries: Vec::new(),
+            selected_glossary: None,
+            term_source: String::new(),
+            term_target: String::new(),
+            editing_term: None,
+            tools: None,
+            tools_busy: None,
+            hf_token_input: String::new(),
+            drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
+            project_filter: ProjectFilter::default(),
+        };
+
+        assert!(!app.can_retry(&app.jobs[0]));
+        assert!(!app.can_retry(&app.jobs[1]));
+        assert!(!app.can_retry(&app.jobs[2]));
+
+        // Blocked while cleanup is pending.
+        let _ = app.update(Message::Retry("job-failed".into()));
+        assert_eq!(app.page, Page::Projects);
+        assert!(app.pending_job.is_none());
+
+        app.jobs[0].cleanup = Cleanup::Stopped;
+        assert!(app.can_retry(&app.jobs[0]));
+
+        let _ = app.update(Message::Retry("job-failed".into()));
+        assert_eq!(app.page, Page::Detail);
+        assert_eq!(app.selected.as_deref(), Some("job-failed"));
+        assert_eq!(app.pending_job.as_deref(), Some("job-failed"));
+        assert_eq!(app.jobs[0].status, Status::Running);
+        assert_eq!(app.jobs[0].cleanup, Cleanup::Active);
+        assert!(app.notice.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subtitle_style_persists_across_jobs_and_batch_export_filters_eligible() {
+        let dir = std::env::temp_dir().join(format!(
+            "speeto-style-batch-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let service = Arc::new(
+            Localizer::open(
+                dir.clone(),
+                Box::new(Ffmpeg::default()),
+                Box::new(localizer_core::provider::MockColab),
+            )
+            .unwrap(),
+        );
+        let mut review_video = demo::project();
+        review_video.id = "vid-review".into();
+        review_video.status = Status::Review;
+        review_video.media.video = true;
+
+        let mut completed_video = demo::project();
+        completed_video.id = "vid-done".into();
+        completed_video.status = Status::Completed;
+        completed_video.media.video = true;
+        completed_video.settings.target_lang = Language::Jp;
+
+        let mut audio_only = demo::project();
+        audio_only.id = "aud-review".into();
+        audio_only.status = Status::Review;
+        audio_only.media.video = false;
+
+        let mut draft_video = demo::project();
+        draft_video.id = "vid-draft".into();
+        draft_video.status = Status::Draft;
+        draft_video.media.video = true;
+
+        let mut app = App {
+            service: Some(service.clone()),
+            prefs: Prefs::default(),
+            jobs: vec![review_video, completed_video, audio_only, draft_video],
+            health: None,
+            loading: false,
+            notice: None,
+            page: Page::Projects,
+            selected: None,
+            search: String::new(),
+            review_search: String::new(),
+            draft: None,
+            layer: Layer::Translation,
+            segment: None,
+            resolved: false,
+            modal: None,
+            player: None,
+            position: 0,
+            captions: false,
+            pad_pct: DEFAULT_PAD_PCT,
+            font_size: DEFAULT_FONT_SIZE,
+            max_line: DEFAULT_MAX_LINE,
+            fullscreen: false,
+            size: Size::new(1440.0, 960.0),
+            id: None,
+            busy: false,
+            pending_job: None,
+            pulse: 0,
+            step_started_at: None,
+            loading_player: false,
+            polling: false,
+            nav_open: false,
+            yt_queue: VecDeque::new(),
+            yt_active: None,
+            yt_imported: 0,
+            export_queue: VecDeque::new(),
+            export_active: None,
+            export_dir: None,
+            export_done: 0,
+            export_errors: Vec::new(),
+            glossaries: Vec::new(),
+            selected_glossary: None,
+            term_source: String::new(),
+            term_target: String::new(),
+            editing_term: None,
+            tools: None,
+            tools_busy: None,
+            hf_token_input: String::new(),
+            drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
+            project_filter: ProjectFilter::default(),
+        };
+
+        let _ = app.update(Message::PadRatio(24));
+        let _ = app.update(Message::FontSize(28));
+        let _ = app.update(Message::MaxLine(32));
+        let _ = app.update(Message::SaveSubtitleStyle);
+
+        let saved = service.prefs();
+        assert_eq!(saved.pad_pct, 24);
+        assert_eq!(saved.font_size, 28);
+        assert_eq!(saved.max_line, 32);
+
+        // Switching to a Japanese job must keep the shared batch subtitle settings.
+        let _ = app.update(Message::Open("vid-done".into()));
+        assert_eq!(app.pad_pct, 24);
+        assert_eq!(app.font_size, 28);
+        assert_eq!(app.max_line, 32);
+
+        // Batch export includes only Review/Completed video jobs with segments.
+        let eligible: Vec<&str> = app
+            .batch_export_eligible_jobs()
+            .into_iter()
+            .map(|job| job.id.as_str())
+            .collect();
+        assert_eq!(eligible, vec!["vid-review", "vid-done"]);
+
+        let _ = app.update(Message::OpenBatchExport);
+        match &app.modal {
+            Some(Modal::BatchExport { selected_ids }) => {
+                assert_eq!(
+                    selected_ids,
+                    &vec!["vid-review".to_string(), "vid-done".to_string()]
+                );
+            }
+            _ => panic!("expected Modal::BatchExport"),
+        }
+        let _ = app.update(Message::ToggleBatchExportJob("vid-review".into()));
+        match &app.modal {
+            Some(Modal::BatchExport { selected_ids }) => {
+                assert_eq!(selected_ids, &vec!["vid-done".to_string()]);
+            }
+            _ => panic!("expected Modal::BatchExport"),
+        }
+        let _ = app.update(Message::ToggleAllBatchExportJobs);
+        match &app.modal {
+            Some(Modal::BatchExport { selected_ids }) => {
+                assert_eq!(selected_ids.len(), 2);
+            }
+            _ => panic!("expected Modal::BatchExport"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

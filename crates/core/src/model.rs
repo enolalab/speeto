@@ -300,9 +300,24 @@ impl fmt::Display for LlmModelPreset {
 }
 
 pub const DEFAULT_DRIVE_FOLDER: &str = "Speeto";
+pub const DEFAULT_PAD_PCT: u32 = 15;
+pub const DEFAULT_FONT_SIZE: u32 = 20;
+pub const DEFAULT_MAX_LINE: u32 = 42;
 
 fn default_drive_folder() -> String {
     DEFAULT_DRIVE_FOLDER.to_string()
+}
+
+const fn default_pad_pct() -> u32 {
+    DEFAULT_PAD_PCT
+}
+
+const fn default_font_size() -> u32 {
+    DEFAULT_FONT_SIZE
+}
+
+const fn default_max_line() -> u32 {
+    DEFAULT_MAX_LINE
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -324,6 +339,12 @@ pub struct Prefs {
     pub drive_folder: String,
     #[serde(default)]
     pub onboarding_dismissed: bool,
+    #[serde(default = "default_pad_pct")]
+    pub pad_pct: u32,
+    #[serde(default = "default_font_size")]
+    pub font_size: u32,
+    #[serde(default = "default_max_line")]
+    pub max_line: u32,
 }
 
 impl Default for Prefs {
@@ -337,6 +358,9 @@ impl Default for Prefs {
             drive_enabled: false,
             drive_folder: DEFAULT_DRIVE_FOLDER.to_string(),
             onboarding_dismissed: false,
+            pad_pct: DEFAULT_PAD_PCT,
+            font_size: DEFAULT_FONT_SIZE,
+            max_line: DEFAULT_MAX_LINE,
         }
     }
 }

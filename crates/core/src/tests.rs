@@ -55,6 +55,9 @@ fn language_preferences_persist_and_apply_to_new_imports() {
         drive_enabled: true,
         drive_folder: "SpeetoCache".into(),
         onboarding_dismissed: true,
+        pad_pct: 22,
+        font_size: 24,
+        max_line: 36,
     };
     service.save_prefs(prefs.clone()).unwrap();
     drop(service);
@@ -842,14 +845,23 @@ fn prefs_backward_compat_and_switchable_provider_reload() {
     assert!(!legacy.drive_enabled);
     assert_eq!(legacy.drive_folder, DEFAULT_DRIVE_FOLDER);
     assert!(!legacy.onboarding_dismissed);
+    assert_eq!(legacy.pad_pct, DEFAULT_PAD_PCT);
+    assert_eq!(legacy.font_size, DEFAULT_FONT_SIZE);
+    assert_eq!(legacy.max_line, DEFAULT_MAX_LINE);
 
     let updated = Prefs {
         onboarding_dismissed: true,
+        pad_pct: 20,
+        font_size: 26,
+        max_line: 34,
         ..legacy
     };
     let encoded = serde_json::to_string(&updated).unwrap();
     let decoded: Prefs = serde_json::from_str(&encoded).unwrap();
     assert!(decoded.onboarding_dismissed);
+    assert_eq!(decoded.pad_pct, 20);
+    assert_eq!(decoded.font_size, 26);
+    assert_eq!(decoded.max_line, 34);
 
     use crate::colab::SwitchableProvider;
     let provider = SwitchableProvider::with_colab(None, false);
@@ -876,4 +888,75 @@ fn prefs_backward_compat_and_switchable_provider_reload() {
     assert!(!provider.is_live());
     assert!(provider.set_live(true));
     assert!(provider.is_live());
+}
+
+#[test]
+fn reconcile_preserves_failure_message_and_allows_resume() {
+    struct FailOnceAtStepProvider {
+        fail_at: usize,
+        failed: AtomicBool,
+    }
+
+    impl InferenceProvider for FailOnceAtStepProvider {
+        fn name(&self) -> &'static str {
+            "FailOnce"
+        }
+
+        fn start(&self, run: RunId<'_>) -> Result<()> {
+            MockColab.start(run)
+        }
+
+        fn next_batch(&self, request: BatchRequest<'_>) -> Result<Batch> {
+            if request.checkpoint == self.fail_at && !self.failed.swap(true, Ordering::SeqCst) {
+                return Err(Error::Invalid("worker.py missing on fresh VM".into()));
+            }
+            MockColab.next_batch(request)
+        }
+
+        fn stop(&self, run: RunId<'_>) -> Result<bool> {
+            MockColab.stop(run)
+        }
+
+        fn reconcile(&self, run: RunId<'_>) -> Result<bool> {
+            MockColab.reconcile(run)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let provider = FailOnceAtStepProvider {
+        fail_at: 2,
+        failed: AtomicBool::new(false),
+    };
+    let service =
+        Localizer::open(root.join("local"), Box::new(FakeMedia), Box::new(provider)).unwrap();
+    let job = prepare(&service, draft(root, &service), Scenario::Normal);
+    service.action(&job.id, Action::Start).unwrap();
+    for _ in 0..3 {
+        tick(&service, &job.id);
+    }
+
+    let failed = service.get(&job.id).unwrap();
+    assert_eq!(failed.status, Status::Failed);
+    assert_eq!(failed.cleanup, Cleanup::Pending);
+    assert_eq!(failed.completed_steps, 2);
+    let original_message = failed.message.clone().unwrap();
+    assert!(original_message.contains("worker.py missing on fresh VM"));
+
+    let reconciled = service.action(&job.id, Action::Reconcile).unwrap();
+    assert_eq!(reconciled.status, Status::Failed);
+    assert_eq!(reconciled.cleanup, Cleanup::Stopped);
+    assert_eq!(
+        reconciled.message.as_deref(),
+        Some(original_message.as_str())
+    );
+
+    let resumed = service.action(&job.id, Action::Resume).unwrap();
+    assert_eq!(resumed.status, Status::Running);
+    assert_eq!(resumed.completed_steps, 2);
+    for _ in 2..STEPS {
+        tick(&service, &job.id);
+    }
+    let review = service.get(&job.id).unwrap();
+    assert_eq!(review.status, Status::Review);
 }

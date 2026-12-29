@@ -2,7 +2,6 @@ use crate::model::{ExportFormat, ExportPreview, Job, Language, Status};
 use crate::{Error, Result};
 use serde_json::json;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -763,8 +762,15 @@ pub fn preview(job: &Job, format: ExportFormat, max_line: usize) -> Result<Expor
 
 /// Default fraction of the source height added as a black bar below the picture.
 pub const PAD_FRACTION: f64 = 0.15;
-/// Default subtitle font size (libass points) used when burning subtitles in.
+/// Default subtitle font size (Iced px at 720p reference height) used when burning subtitles in.
 pub const BURN_FONT_SIZE: u32 = 20;
+
+const ASS_PLAY_RES_Y_BASE: f64 = 720.0;
+/// PlusJakartaSans.ttf metric: (ascender 1038 - descender -222) / UPEM 1000 = 1.260.
+/// libass scales Fontsize by (ascender - descender), whereas Iced scales by em-size.
+const ASS_FONT_HEIGHT_RATIO: f64 = 1.26;
+const SUBTITLE_FONT_NAME: &str = "Plus Jakarta Sans";
+const SUBTITLE_FONT_BYTES: &[u8] = include_bytes!("../../../assets/PlusJakartaSans.ttf");
 
 /// Escape a filesystem path for the ffmpeg `subtitles` filter argument.
 pub fn escape_filter_path(path: &Path) -> String {
@@ -793,6 +799,185 @@ pub fn srt_content(job: &Job, max_line: usize) -> String {
         .unwrap();
     }
     content
+}
+
+fn parse_srt_timestamp_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let (hms, ms_raw) = trimmed
+        .split_once(',')
+        .or_else(|| trimmed.split_once('.'))?;
+    let mut parts = hms.split(':');
+    let hours = parts.next()?.parse::<u64>().ok()?;
+    let minutes = parts.next()?.parse::<u64>().ok()?;
+    let seconds = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let ms_digits: String = ms_raw.chars().take(3).collect();
+    let mut ms = ms_digits.parse::<u64>().ok()?;
+    if ms_digits.len() == 1 {
+        ms *= 100;
+    } else if ms_digits.len() == 2 {
+        ms *= 10;
+    }
+    Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + ms)
+}
+
+fn ass_clock(ms: u64) -> String {
+    let total_cs = (ms + 5) / 10;
+    let hours = total_cs / 360_000;
+    let minutes = (total_cs / 6_000) % 60;
+    let seconds = (total_cs / 100) % 60;
+    let centis = total_cs % 100;
+    format!("{hours}:{minutes:02}:{seconds:02}.{centis:02}")
+}
+
+fn escape_ass_text(line: &str) -> String {
+    line.replace('\\', "\\\\")
+        .replace('{', "\\{")
+        .replace('}', "\\}")
+}
+
+/// Convert SRT subtitles into ASS matching the desktop CC preview's 720p
+/// reference coordinate system, embedded font metrics, black-bar centering,
+/// and bottom-aligned overlay mode at 0% padding.
+pub fn ass_content_from_srt(
+    srt: &str,
+    pad_fraction: f64,
+    font_size: u32,
+    video_size: (u32, u32),
+) -> String {
+    let (src_w, src_h) = if video_size.0 > 0 && video_size.1 > 0 {
+        video_size
+    } else {
+        (1280, 720)
+    };
+    let play_res_x = (ASS_PLAY_RES_Y_BASE * f64::from(src_w) / f64::from(src_h))
+        .round()
+        .clamp(320.0, 2560.0) as u32;
+    let pad_fraction = pad_fraction.max(0.0);
+    let bar_res_y = (ASS_PLAY_RES_Y_BASE * pad_fraction).round() as u32;
+    let play_res_y = (ASS_PLAY_RES_Y_BASE as u32) + bar_res_y;
+    let ass_font_size = (f64::from(font_size.clamp(8, 72)) * ASS_FONT_HEIGHT_RATIO).round() as u32;
+    let outline = if bar_res_y > 0 { "0" } else { "2" };
+    let alignment = if bar_res_y > 0 { 5 } else { 2 };
+    let center_x = play_res_x / 2;
+    let center_y = (ASS_PLAY_RES_Y_BASE as u32) + bar_res_y / 2;
+
+    let mut out = String::new();
+    writeln!(out, "[Script Info]").unwrap();
+    writeln!(out, "ScriptType: v4.00+").unwrap();
+    writeln!(out, "PlayResX: {play_res_x}").unwrap();
+    writeln!(out, "PlayResY: {play_res_y}").unwrap();
+    writeln!(out, "ScaledBorderAndShadow: yes").unwrap();
+    writeln!(out, "WrapStyle: 2").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "[V4+ Styles]").unwrap();
+    writeln!(
+        out,
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "Style: Default,{SUBTITLE_FONT_NAME},{ass_font_size},&H00F4F0F2,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,{outline},0,{alignment},32,32,24,1"
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "[Events]").unwrap();
+    writeln!(
+        out,
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+    )
+    .unwrap();
+
+    let normalized = srt.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block.lines().collect();
+        let Some(timing_idx) = lines.iter().position(|line| line.contains("-->")) else {
+            continue;
+        };
+        let Some((start_raw, end_raw)) = lines[timing_idx].split_once("-->") else {
+            continue;
+        };
+        let end_token = end_raw.split_whitespace().next().unwrap_or(end_raw);
+        let (Some(start_ms), Some(end_ms)) = (
+            parse_srt_timestamp_ms(start_raw),
+            parse_srt_timestamp_ms(end_token),
+        ) else {
+            continue;
+        };
+        let text_lines: Vec<String> = lines[timing_idx + 1..]
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| escape_ass_text(line))
+            .collect();
+        if text_lines.is_empty() {
+            continue;
+        }
+        let body = text_lines.join("\\N");
+        let start = ass_clock(start_ms);
+        let end = ass_clock(end_ms.max(start_ms));
+        if bar_res_y > 0 {
+            writeln!(
+                out,
+                "Dialogue: 0,{start},{end},Default,,0,0,0,,{{\\an5\\pos({center_x},{center_y})}}{body}"
+            )
+            .unwrap();
+        } else {
+            writeln!(out, "Dialogue: 0,{start},{end},Default,,0,0,0,,{body}").unwrap();
+        }
+    }
+    out
+}
+
+/// ffmpeg video filter that pads (optional black bar) and renders an ASS file
+/// using an explicit fonts directory so output matches desktop preview.
+pub fn burn_ass_filter(ass: &Path, fonts_dir: Option<&Path>, pad_fraction: f64) -> String {
+    let mut filter = String::from("scale=ceil(iw/2)*2:ceil(ih/2)*2");
+    if pad_fraction > 0.0 {
+        filter.push_str(&format!(
+            ",pad=ceil(iw/2)*2:ceil(ih*{:.3}/2)*2:0:0:black",
+            1.0 + pad_fraction
+        ));
+    }
+    filter.push_str(&format!(",subtitles='{}'", escape_filter_path(ass)));
+    if let Some(dir) = fonts_dir {
+        filter.push_str(&format!(":fontsdir='{}'", escape_filter_path(dir)));
+    }
+    filter
+}
+
+fn probe_video_dimensions(root: Option<&Path>, source: &Path) -> (u32, u32) {
+    let Some(ffprobe) = crate::media::executable_in("ffprobe", root) else {
+        return (1280, 720);
+    };
+    let mut command = Command::new(ffprobe);
+    command
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=s=x:p=0",
+        ])
+        .arg(source);
+    let Ok(bytes) = crate::media::run(&mut command, Duration::from_secs(10)) else {
+        return (1280, 720);
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let first = text.lines().next().unwrap_or("").trim();
+    let Some((w, h)) = first.split_once('x') else {
+        return (1280, 720);
+    };
+    match (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+        (Ok(width), Ok(height)) if width > 0 && height > 0 => (width, height),
+        _ => (1280, 720),
+    }
 }
 
 /// ffmpeg video filter that burns subtitles in, optionally onto a black bar
@@ -845,10 +1030,15 @@ pub fn render_burned_video_in(
     let ffmpeg = crate::media::executable_in("ffmpeg", root).ok_or(Error::Unavailable(
         "Cần cài FFmpeg để xuất video ghép phụ đề.",
     ))?;
-    let mut subtitles = tempfile::Builder::new().suffix(".srt").tempfile()?;
-    subtitles.write_all(srt.as_bytes())?;
-    subtitles.flush()?;
-    let filter = burn_filter(subtitles.path(), pad_fraction, font_size);
+    let temp = tempfile::tempdir()?;
+    let fonts_dir = temp.path().join("fonts");
+    std::fs::create_dir_all(&fonts_dir)?;
+    std::fs::write(fonts_dir.join("PlusJakartaSans.ttf"), SUBTITLE_FONT_BYTES)?;
+    let video_size = probe_video_dimensions(root, source);
+    let ass = ass_content_from_srt(srt, pad_fraction, font_size, video_size);
+    let ass_path = temp.path().join("subtitles.ass");
+    std::fs::write(&ass_path, ass.as_bytes())?;
+    let filter = burn_ass_filter(&ass_path, Some(&fonts_dir), pad_fraction);
     let mut command = Command::new(ffmpeg);
     command.args(["-hide_banner", "-v", "error", "-nostdin", "-y", "-i"]);
     command.arg(source);
@@ -1071,6 +1261,49 @@ mod tests {
         assert!(padded.contains("Alignment=2"));
         // Subtitles render after padding so they land inside the black bar.
         assert!(padded.find("pad=").unwrap() < padded.find("subtitles=").unwrap());
+    }
+
+    #[test]
+    fn ass_content_centers_in_black_bar_and_scales_to_720p_reference() {
+        let srt = "1\n00:00:01,250 --> 00:00:04,500\nDòng thứ nhất\nDòng {hai}\n\n";
+        let ass = ass_content_from_srt(srt, 0.15, 20, (1920, 1080));
+        assert!(ass.contains("PlayResX: 1280\n"));
+        assert!(ass.contains("PlayResY: 828\n"));
+        assert!(ass.contains("WrapStyle: 2\n"));
+        assert!(ass.contains("Style: Default,Plus Jakarta Sans,25,"));
+        assert!(ass.contains(",0,0,5,32,32,24,1\n"));
+        assert!(ass.contains(
+            "Dialogue: 0,0:00:01.25,0:00:04.50,Default,,0,0,0,,{\\an5\\pos(640,774)}Dòng thứ nhất\\NDòng \\{hai\\}"
+        ));
+
+        let four_by_three = ass_content_from_srt(srt, 0.15, 20, (640, 480));
+        assert!(four_by_three.contains("PlayResX: 960\n"));
+        assert!(four_by_three.contains("{\\an5\\pos(480,774)}"));
+    }
+
+    #[test]
+    fn ass_content_overlay_mode_uses_bottom_alignment_at_zero_pad() {
+        let srt = "1\n00:00:00,000 --> 00:00:02,000\nXin chào\n\n";
+        let ass = ass_content_from_srt(srt, 0.0, 24, (1280, 720));
+        assert!(ass.contains("PlayResX: 1280\n"));
+        assert!(ass.contains("PlayResY: 720\n"));
+        assert!(ass.contains("Style: Default,Plus Jakarta Sans,30,"));
+        assert!(ass.contains(",2,0,2,32,32,24,1\n"));
+        assert!(!ass.contains("\\pos("));
+        assert!(ass.contains("Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Xin chào\n"));
+    }
+
+    #[test]
+    fn burn_ass_filter_includes_pad_and_fontsdir() {
+        let ass = Path::new("/tmp/speeto/subtitles.ass");
+        let fonts = Path::new("/tmp/speeto/fonts");
+        let filter = burn_ass_filter(ass, Some(fonts), 0.15);
+        assert!(filter.starts_with("scale=ceil(iw/2)*2:ceil(ih/2)*2"));
+        assert!(filter.contains(",pad=ceil(iw/2)*2:ceil(ih*1.150/2)*2:0:0:black"));
+        assert!(
+            filter.contains(",subtitles='/tmp/speeto/subtitles.ass':fontsdir='/tmp/speeto/fonts'")
+        );
+        assert!(filter.find("pad=").unwrap() < filter.find("subtitles=").unwrap());
     }
 
     #[test]
