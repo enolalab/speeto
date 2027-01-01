@@ -1,3 +1,4 @@
+pub mod cli;
 pub mod colab;
 pub mod demo;
 pub mod export;
@@ -71,7 +72,7 @@ pub struct Localizer {
     db: Mutex<Connection>,
     pending_colab_login: Mutex<Option<tools::PendingColabLogin>>,
     advancing: AtomicBool,
-    _instance: File,
+    _instance: Option<File>,
     root: PathBuf,
     media: Box<dyn MediaProcessor>,
     provider: Box<dyn InferenceProvider>,
@@ -152,7 +153,7 @@ impl Localizer {
             db: Mutex::new(db),
             pending_colab_login: Mutex::new(None),
             advancing: AtomicBool::new(false),
-            _instance: instance,
+            _instance: Some(instance),
             root,
             media,
             provider,
@@ -161,6 +162,41 @@ impl Localizer {
         service.media.reload(Some(&service.root));
         service.sync_provider_prefs(&prefs);
         service.recover_interrupted()?;
+        Ok(service)
+    }
+
+    /// Open an existing workspace in read-only mode without taking `instance.lock`
+    /// or mutating interrupted jobs. Safe to call while the Speeto desktop app is open.
+    pub fn open_readonly(
+        root: PathBuf,
+        media: Box<dyn MediaProcessor>,
+        provider: Box<dyn InferenceProvider>,
+    ) -> Result<Self> {
+        let db_path = root.join("state.sqlite3");
+        if !db_path.is_file() {
+            return Self::open(root, media, provider);
+        }
+        let db = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.execute_batch("PRAGMA busy_timeout=3000;")?;
+        let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != 2 {
+            return Err(Error::Unavailable("Phiên bản dữ liệu không tương thích."));
+        }
+        let service = Self {
+            db: Mutex::new(db),
+            pending_colab_login: Mutex::new(None),
+            advancing: AtomicBool::new(false),
+            _instance: None,
+            root,
+            media,
+            provider,
+        };
+        let prefs = service.prefs();
+        service.media.reload(Some(&service.root));
+        service.sync_provider_prefs(&prefs);
         Ok(service)
     }
 
@@ -1256,14 +1292,32 @@ impl Localizer {
             recovered: bool,
         }
 
-        let candidates: Vec<Candidate> = {
+        let live_provider = self.provider.is_live();
+        let (candidates, has_more_queued, mut next_unprepared_queued): (
+            Vec<Candidate>,
+            bool,
+            Option<String>,
+        ) = {
             let db = self.connection()?;
+            let records = Self::records(&db)?;
             let mut list = Vec::new();
-            for record in Self::records(&db)? {
-                if record.job.status != Status::Running
-                    || record.starting
-                    || now().saturating_sub(record.job.updated_at) < 1450
-                {
+            let mut queued_unprepared: Vec<(u64, u64, String)> = Vec::new();
+            let mut queued_count = 0usize;
+            for record in records {
+                if record.job.status == Status::Queued {
+                    queued_count += 1;
+                    if !record.job.prepared {
+                        queued_unprepared.push((
+                            record.queue_order.unwrap_or(u64::MAX),
+                            record.job.updated_at,
+                            record.job.id,
+                        ));
+                    }
+                    continue;
+                }
+                let throttled =
+                    !live_provider && now().saturating_sub(record.job.updated_at) < 1450;
+                if record.job.status != Status::Running || record.starting || throttled {
                     continue;
                 }
                 let elapsed = record.elapsed
@@ -1293,8 +1347,12 @@ impl Localizer {
                     recovered: record.recovered,
                 });
             }
-            list
+            queued_unprepared.sort_by_key(|(order, updated, _)| (*order, *updated));
+            let next_unprepared = queued_unprepared.into_iter().next().map(|(_, _, id)| id);
+            (list, queued_count > 0, next_unprepared)
         };
+
+        let mut reusable_attempt: Option<(String, Scenario)> = None;
 
         for candidate in candidates {
             if candidate.expired {
@@ -1316,7 +1374,7 @@ impl Localizer {
                 continue;
             }
 
-            let outcome = match (&candidate.audio, candidate.attempt_id.as_deref()) {
+            let run_next_batch = || match (&candidate.audio, candidate.attempt_id.as_deref()) {
                 (Ok(audio), Some(attempt_id)) => self.provider.next_batch(BatchRequest {
                     run: RunId {
                         job_id: &candidate.job_id,
@@ -1329,21 +1387,69 @@ impl Localizer {
                     settings: &candidate.settings,
                     source: &candidate.source,
                     recovered: candidate.recovered,
+                    has_more_queued,
                 }),
                 (Err(error), _) => Err(Error::Invalid(error.to_string())),
                 (_, None) => Err(Error::Unavailable("Không tìm thấy mã phiên của tác vụ.")),
             };
 
+            let outcome = if live_provider && candidate.scenario == Scenario::Normal {
+                if let Some(next_id) = next_unprepared_queued.take() {
+                    std::thread::scope(|scope| {
+                        let pre_handle = scope.spawn(|| {
+                            let _ = self.prepare(&next_id);
+                        });
+                        let res = run_next_batch();
+                        let _ = pre_handle.join();
+                        res
+                    })
+                } else {
+                    run_next_batch()
+                }
+            } else {
+                run_next_batch()
+            };
+
+            let keep_session_for_batch = if matches!(outcome, Ok(Batch::Review { .. }))
+                && reusable_attempt.is_none()
+                && candidate.scenario == Scenario::Normal
+                && candidate.attempt_id.is_some()
+            {
+                let db = self.connection()?;
+                let records = Self::records(&db)?;
+                let still_running = records.iter().any(|r| {
+                    r.job.id == candidate.job_id
+                        && r.job.status == Status::Running
+                        && r.attempt == candidate.attempt_id
+                });
+                let has_queued = records
+                    .iter()
+                    .any(|r| r.job.id != candidate.job_id && r.job.status == Status::Queued);
+                let other_busy = records.iter().any(|r| {
+                    r.job.id != candidate.job_id
+                        && (r.job.status == Status::Running
+                            || r.starting
+                            || matches!(r.job.cleanup, Cleanup::Active | Cleanup::Pending))
+                });
+                still_running && has_queued && !other_busy
+            } else {
+                false
+            };
+
             let review_cleanup = if matches!(outcome, Ok(Batch::Review { .. })) {
-                Some(
-                    candidate
-                        .attempt_id
-                        .as_deref()
-                        .map(|attempt| {
-                            self.stop_run(&candidate.job_id, attempt, candidate.scenario)
-                        })
-                        .unwrap_or(Cleanup::Pending),
-                )
+                if keep_session_for_batch {
+                    Some(Cleanup::Stopped)
+                } else {
+                    Some(
+                        candidate
+                            .attempt_id
+                            .as_deref()
+                            .map(|attempt| {
+                                self.stop_run(&candidate.job_id, attempt, candidate.scenario)
+                            })
+                            .unwrap_or(Cleanup::Pending),
+                    )
+                }
             } else {
                 None
             };
@@ -1351,6 +1457,12 @@ impl Localizer {
             let db = self.connection()?;
             let (_, mut record) = Self::load(&db, &candidate.job_id)?;
             if record.job.status != Status::Running || record.attempt != candidate.attempt_id {
+                drop(db);
+                if keep_session_for_batch {
+                    if let Some(attempt) = candidate.attempt_id.as_deref() {
+                        let _ = self.stop_run(&candidate.job_id, attempt, candidate.scenario);
+                    }
+                }
                 continue;
             }
             match outcome {
@@ -1384,6 +1496,11 @@ impl Localizer {
                     record.job.findings = findings;
                     record.job.status = Status::Review;
                     record.job.cleanup = review_cleanup.unwrap_or(Cleanup::Pending);
+                    if keep_session_for_batch {
+                        if let Some(attempt_id) = candidate.attempt_id.clone() {
+                            reusable_attempt = Some((attempt_id, candidate.scenario));
+                        }
+                    }
                     if let Some(path) = dub_audio {
                         self.store_dub(&db, &record.job.id, &path)?;
                         record.job.dubbed = true;
@@ -1396,9 +1513,48 @@ impl Localizer {
                     }
                 }
                 Err(error) => {
+                    let failure_cleanup = if candidate.scenario == Scenario::Normal {
+                        let should_isolate = candidate.attempt_id.is_some()
+                            && Self::records(&db).is_ok_and(|records| {
+                                records.iter().any(|r| {
+                                    r.job.id != candidate.job_id && r.job.status == Status::Queued
+                                })
+                            });
+                        if should_isolate {
+                            drop(db);
+                            let cleanup = candidate
+                                .attempt_id
+                                .as_deref()
+                                .map(|attempt| {
+                                    self.stop_run(&candidate.job_id, attempt, candidate.scenario)
+                                })
+                                .unwrap_or(Cleanup::Pending);
+                            let db = self.connection()?;
+                            let (_, mut record) = Self::load(&db, &candidate.job_id)?;
+                            if record.job.status == Status::Running
+                                && record.attempt == candidate.attempt_id
+                            {
+                                Self::take_elapsed(&mut record);
+                                record.job.status = Status::Failed;
+                                record.job.cleanup = cleanup;
+                                let detail = error.to_string();
+                                let message = if detail.trim().is_empty() {
+                                    "Provider trả về lỗi. Đã dừng phiên và tiếp tục video kế tiếp trong batch.".to_string()
+                                } else {
+                                    format!("Provider trả về lỗi: {detail} Đã tiếp tục video kế tiếp trong batch.")
+                                };
+                                record.job.message = Some(message);
+                                Self::save(&db, &mut record)?;
+                            }
+                            continue;
+                        }
+                        Cleanup::Pending
+                    } else {
+                        Cleanup::Pending
+                    };
                     Self::take_elapsed(&mut record);
                     record.job.status = Status::Failed;
-                    record.job.cleanup = Cleanup::Pending;
+                    record.job.cleanup = failure_cleanup;
                     let detail = error.to_string();
                     let message = if detail.trim().is_empty() {
                         "Provider trả về lỗi. Tiến độ trước đó đã được giữ lại.".to_string()
@@ -1411,19 +1567,20 @@ impl Localizer {
             Self::save(&db, &mut record)?;
         }
 
-        self.start_next_queued()?;
+        self.start_next_queued(reusable_attempt)?;
         Ok(())
     }
 
-    fn start_next_queued(&self) -> Result<()> {
+    fn start_next_queued(&self, mut reusable_attempt: Option<(String, Scenario)>) -> Result<()> {
         struct NextQueued {
             job_id: String,
             attempt_id: String,
             scenario: Scenario,
             needs_prepare: bool,
+            reused_session: bool,
         }
 
-        let next: Option<NextQueued> = {
+        let (next, unused_attempt): (Option<NextQueued>, Option<(String, Scenario)>) = {
             let db = self.connection()?;
             let records = Self::records(&db)?;
             let busy = records.iter().any(|record| {
@@ -1432,7 +1589,7 @@ impl Localizer {
                     || matches!(record.job.cleanup, Cleanup::Active | Cleanup::Pending)
             });
             if busy {
-                None
+                (None, reusable_attempt.take())
             } else {
                 let mut queued: Vec<Record> = records
                     .into_iter()
@@ -1445,8 +1602,20 @@ impl Localizer {
                     )
                 });
                 if let Some(mut record) = queued.into_iter().next() {
-                    let attempt_id = uuid::Uuid::new_v4().to_string();
                     let scenario = record.job.settings.scenario;
+                    let (attempt_id, reused_session, unused) = if scenario == Scenario::Normal {
+                        if let Some((reused_id, _)) = reusable_attempt.take() {
+                            (reused_id, true, None)
+                        } else {
+                            (uuid::Uuid::new_v4().to_string(), false, None)
+                        }
+                    } else {
+                        (
+                            uuid::Uuid::new_v4().to_string(),
+                            false,
+                            reusable_attempt.take(),
+                        )
+                    };
                     let needs_prepare = !record.job.prepared;
                     record.starting = true;
                     record.queue_order = None;
@@ -1455,24 +1624,36 @@ impl Localizer {
                     record.job.cleanup = Cleanup::Active;
                     record.job.message = Some(
                         if self.provider.is_live() {
-                            "Đang trích âm thanh & khởi tạo Google Colab GPU cho video trong batch…"
+                            if reused_session {
+                                "Đang trích âm thanh & tái sử dụng phiên Google Colab GPU cho video tiếp theo…"
+                            } else {
+                                "Đang trích âm thanh & khởi tạo Google Colab GPU cho video trong batch…"
+                            }
                         } else {
                             "Đang khởi chạy video tiếp theo trong hàng đợi batch…"
                         }
                         .into(),
                     );
                     Self::save(&db, &mut record)?;
-                    Some(NextQueued {
-                        job_id: record.job.id,
-                        attempt_id,
-                        scenario,
-                        needs_prepare,
-                    })
+                    (
+                        Some(NextQueued {
+                            job_id: record.job.id,
+                            attempt_id,
+                            scenario,
+                            needs_prepare,
+                            reused_session,
+                        }),
+                        unused,
+                    )
                 } else {
-                    None
+                    (None, reusable_attempt.take())
                 }
             }
         };
+
+        if let Some((attempt_id, scenario)) = unused_attempt {
+            let _ = self.stop_run("batch-handoff", &attempt_id, scenario);
+        }
 
         let Some(next) = next else {
             return Ok(());
@@ -1491,6 +1672,12 @@ impl Localizer {
                 scenario: next.scenario,
             })
         });
+
+        let failure_cleanup = if start_result.is_err() && next.reused_session {
+            Some(self.stop_run(&next.job_id, &next.attempt_id, next.scenario))
+        } else {
+            None
+        };
 
         let db = self.connection()?;
         let (_, mut record) = Self::load(&db, &next.job_id)?;
@@ -1515,7 +1702,7 @@ impl Localizer {
                 record.attempt = None;
                 record.started = None;
                 record.job.status = Status::Failed;
-                record.job.cleanup = Cleanup::Idle;
+                record.job.cleanup = failure_cleanup.unwrap_or(Cleanup::Idle);
                 record.job.message = Some(format!("Không thể khởi chạy trong batch: {error}"));
                 Self::save(&db, &mut record)?;
             }
@@ -1574,6 +1761,18 @@ impl Localizer {
         font_size: u32,
         max_line: usize,
     ) -> Result<PathBuf> {
+        self.export_video_with_progress(id, directory, pad_fraction, font_size, max_line, None)
+    }
+
+    pub fn export_video_with_progress(
+        &self,
+        id: &str,
+        directory: &Path,
+        pad_fraction: f64,
+        font_size: u32,
+        max_line: usize,
+        progress: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    ) -> Result<PathBuf> {
         let job = self.get(id)?;
         if !matches!(job.status, Status::Review | Status::Completed) || job.segments.is_empty() {
             return Err(Error::Invalid("Cần xử lý video trước khi xuất.".into()));
@@ -1618,7 +1817,7 @@ impl Localizer {
         } else {
             None
         };
-        export::render_burned_video_in(
+        export::render_burned_video_with_progress(
             Some(&self.root),
             &source,
             &export::srt_content(&job, max_line),
@@ -1626,6 +1825,8 @@ impl Localizer {
             pad_fraction,
             font_size,
             dub.as_deref(),
+            job.media.duration_ms,
+            progress,
         )?;
         Ok(destination)
     }

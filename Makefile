@@ -1,4 +1,4 @@
-.PHONY: help deps doctor _check-desktop-deps run run-colab run-mock build release run-release package-deb package-appimage check check-core test-ignored e2e clean
+.PHONY: help deps doctor _check-desktop-deps run run-colab run-mock build release run-release build-cli release-cli package-deb package-appimage check check-core test-ignored e2e clean
 
 CARGO ?= cargo
 SPEETO_GPU ?= L4,T4
@@ -14,6 +14,8 @@ help:
 	@echo "  make run-mock      Chạy ứng dụng desktop ở chế độ mô phỏng (0 CU)"
 	@echo "  make release          Build bản release (target/release/speeto)"
 	@echo "  make run-release      Build và chạy bản release"
+	@echo "  make build-cli        Build CLI thuần core (target/debug/speeto-cli)"
+	@echo "  make release-cli      Build CLI release thuần core (target/release/speeto-cli)"
 	@echo "  make package-deb      Đóng gói Linux .deb vào dist/"
 	@echo "  make package-appimage Tạo AppDir / AppImage Linux vào dist/"
 	@echo "  make check         Chạy fmt + clippy + test toàn bộ workspace"
@@ -79,6 +81,12 @@ release: _check-desktop-deps
 
 run-release: _check-desktop-deps
 	$(CARGO) run --locked --release -p speeto
+
+build-cli:
+	$(CARGO) build --locked -p localizer-core --bin speeto-cli
+
+release-cli:
+	$(CARGO) build --locked --release -p localizer-core --bin speeto-cli
 
 package-deb: release
 	./packaging/linux/build-deb.sh --skip-build

@@ -89,7 +89,14 @@ impl Player {
             player.seek(position)?;
         }
         player.set_paused(false)?;
+        if has_video {
+            wait_for_first_video_frame(&player.pipeline);
+        }
         Ok(player)
+    }
+
+    pub fn ended(&self) -> bool {
+        self.video.as_ref().is_some_and(Video::eos)
     }
 
     pub fn position(&self) -> Option<u32> {
@@ -187,6 +194,31 @@ impl Drop for Player {
         if self.video.is_none() {
             let _ = self.pipeline.set_state(gst::State::Null);
         }
+    }
+}
+
+/// Wait until GStreamer's appsink has processed at least one decoded video buffer
+/// (signaled by the arrival of a second buffer on the single-threaded sink pad)
+/// so `iced_video_player`'s zero-initialized NV12 frame buffer (which renders solid
+/// green) is overwritten before the first frame is drawn.
+fn wait_for_first_video_frame(pipeline: &gst::Pipeline) {
+    let Some(pad) = pipeline
+        .by_name("iced_video")
+        .and_then(|element| element.static_pad("sink"))
+    else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        if seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1 {
+            let _ = tx.try_send(());
+        }
+        gst::PadProbeReturn::Ok
+    });
+    if let Some(probe_id) = probe {
+        let _ = rx.recv_timeout(Duration::from_millis(600));
+        pad.remove_probe(probe_id);
     }
 }
 

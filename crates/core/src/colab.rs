@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -195,9 +195,10 @@ fn parse_restored_checkpoints(output: &str) -> RestoredCheckpoints {
     restored
 }
 
-fn missing_prerequisite_stages(
+fn missing_prerequisite_stages_for(
     checkpoint: usize,
     restored: RestoredCheckpoints,
+    rewrite_enabled: bool,
 ) -> Vec<&'static str> {
     let mut stages = Vec::new();
     if checkpoint >= 2 && !restored.asr {
@@ -209,16 +210,25 @@ fn missing_prerequisite_stages(
     if checkpoint >= 4 && !restored.qa {
         stages.push("qa");
     }
-    if checkpoint >= 5 && !restored.rewrite {
+    if checkpoint >= 5 && rewrite_enabled && !restored.rewrite {
         stages.push("rewrite");
     }
     stages
+}
+
+#[cfg(test)]
+fn missing_prerequisite_stages(
+    checkpoint: usize,
+    restored: RestoredCheckpoints,
+) -> Vec<&'static str> {
+    missing_prerequisite_stages_for(checkpoint, restored, true)
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ColabCli {
     config: ColabConfig,
     prepared_sessions: Arc<Mutex<HashSet<String>>>,
+    drive_settled_sessions: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +243,7 @@ impl ColabCli {
         Self {
             config,
             prepared_sessions: Arc::default(),
+            drive_settled_sessions: Arc::default(),
         }
     }
 
@@ -289,6 +300,10 @@ impl ColabCli {
             command.stdin(Stdio::null());
         }
 
+        let verbose = Self::verbose();
+        if verbose {
+            command.env("PYTHONUNBUFFERED", "1");
+        }
         let mut child = command.spawn().map_err(|error| {
             Error::Invalid(format!(
                 "Không thể chạy Colab CLI ({}): {error}",
@@ -300,17 +315,52 @@ impl ColabCli {
                 pipe.write_all(input.as_bytes())?;
             }
         }
-        let output = child.wait_with_output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if Self::verbose() {
-            for line in stdout.lines() {
-                if line.starts_with("[fw:") || line.contains("Session READY") {
-                    eprintln!("{line}");
-                }
-            }
-        }
-        if !output.status.success() {
+        let (status, stdout, stderr) = if verbose {
+            let child_stdout = child.stdout.take();
+            let child_stderr = child.stderr.take();
+            let (stdout, stderr) = std::thread::scope(|scope| {
+                let out_handle = scope.spawn(move || {
+                    let mut buf = String::new();
+                    if let Some(out) = child_stdout {
+                        for line in BufReader::new(out)
+                            .lines()
+                            .map_while(std::result::Result::ok)
+                        {
+                            if line.starts_with("[fw:")
+                                || line.starts_with("[colab]")
+                                || line.contains("Session READY")
+                            {
+                                eprintln!("{line}");
+                            }
+                            buf.push_str(&line);
+                            buf.push('\n');
+                        }
+                    }
+                    buf
+                });
+                let err_handle = scope.spawn(move || {
+                    let mut buf = String::new();
+                    if let Some(mut err) = child_stderr {
+                        let _ = err.read_to_string(&mut buf);
+                    }
+                    buf
+                });
+                (
+                    out_handle.join().unwrap_or_default(),
+                    err_handle.join().unwrap_or_default(),
+                )
+            });
+            let status = child.wait()?;
+            (status, stdout, stderr)
+        } else {
+            let output = child.wait_with_output()?;
+            (
+                output.status,
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        if !status.success() {
             let detail = if stderr.trim().is_empty() {
                 stdout.trim()
             } else {
@@ -340,7 +390,7 @@ impl ColabCli {
                             && !trimmed.starts_with('│')
                     })
                     .unwrap_or(detail);
-                format!("Colab CLI lỗi ({}): {last_line}", output.status)
+                format!("Colab CLI lỗi ({}): {last_line}", status)
             };
             return Err(Error::Invalid(summary));
         }
@@ -366,6 +416,16 @@ impl ColabCli {
     }
 
     fn exec_stage(&self, session: &str, remote_dir: &str, stage: &str) -> Result<String> {
+        self.exec_stage_with_env(session, remote_dir, stage, &[])
+    }
+
+    fn exec_stage_with_env(
+        &self,
+        session: &str,
+        remote_dir: &str,
+        stage: &str,
+        extra_envs: &[(&str, &str)],
+    ) -> Result<String> {
         let runner = concat!(
             "import os\n",
             "_fw_path = os.path.join(os.environ['FW_DIR'], 'worker.py')\n",
@@ -373,19 +433,32 @@ impl ColabCli {
             "    _fw_code = _fw_f.read()\n",
             "exec(compile(_fw_code, _fw_path, 'exec'), globals())\n",
         );
-        let args = vec![
+        let lightweight = matches!(stage, "qa" | "rewrite" | "finalize");
+        let stage_timeout = if lightweight {
+            self.config.exec_timeout_secs.min(300)
+        } else {
+            self.config.exec_timeout_secs
+        };
+        let mut args = vec![
             "exec".into(),
             "-s".into(),
             session.into(),
             "--timeout".into(),
-            self.config.exec_timeout_secs.to_string(),
+            stage_timeout.to_string(),
             "--env".into(),
             format!("FW_DIR={remote_dir}"),
             "--env".into(),
             format!("FW_STAGE={stage}"),
         ];
+        for (key, value) in extra_envs {
+            args.push("--env".into());
+            args.push(format!("{key}={value}"));
+        }
         let marker = format!("[fw:done:{stage}]");
         for attempt in 0..2 {
+            if Self::verbose() {
+                eprintln!("[colab:exec] Running stage '{stage}' on session {session}...");
+            }
             match self.run_cli(&args, Some(runner), &[]) {
                 Ok((stdout, _)) if stdout.contains(&marker) => return Ok(stdout),
                 Ok((stdout, stderr)) => {
@@ -409,8 +482,16 @@ impl ColabCli {
                     )));
                 }
                 Err(Error::Invalid(message))
-                    if attempt == 0 && message.contains("Connection was lost") =>
+                    if attempt == 0
+                        && (message.contains("Connection was lost")
+                            || (lightweight
+                                && (message.contains("timed out")
+                                    || message.contains("TimeoutError")
+                                    || message.contains("vượt quá thời gian chờ")))) =>
                 {
+                    if Self::verbose() {
+                        eprintln!("[colab:exec] Restarting kernel and retrying stage '{stage}'...");
+                    }
                     let _ = self.run_cli(
                         &["restart-kernel".into(), "-s".into(), session.into()],
                         None,
@@ -442,7 +523,12 @@ impl ColabCli {
         };
         let effective_drive_dir = env_non_empty("SPEETO_DRIVE_DIR")
             .unwrap_or_else(|| format!("/content/drive/MyDrive/{folder}"));
-        if self.config.drive_enabled {
+        let drive_already_settled = self
+            .drive_settled_sessions
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(session));
+        if self.config.drive_enabled && !drive_already_settled {
             if let Err(err) = crate::tools::run_colab_drivemount(
                 &self.config.binary,
                 self.config.session_config.as_deref(),
@@ -457,6 +543,13 @@ impl ColabCli {
                     );
                 }
             }
+            if let Ok(mut set) = self.drive_settled_sessions.lock() {
+                set.insert(session.to_string());
+            }
+        } else if self.config.drive_enabled && Self::verbose() {
+            eprintln!(
+                "[colab:drive] Reusing Drive state for active session {session} (skipping drivemount)."
+            );
         }
         let drive_root = effective_drive_dir.trim_end_matches('/');
         let wheels_dir = format!("{drive_root}/wheels");
@@ -467,7 +560,7 @@ impl ColabCli {
         let resuming_py = if resuming { "True" } else { "False" };
         let probe_script = format!(
             concat!(
-                "import os, re, shutil, torch\n",
+                "import importlib.util, os, re, shutil, torch\n",
                 "remote_dir = {remote_dir:?}\n",
                 "drive_job_dir = {drive_job_dir:?}\n",
                 "os.makedirs(remote_dir, exist_ok=True)\n",
@@ -492,7 +585,10 @@ impl ColabCli {
                 "has_wheels = os.path.isdir({wheels_dir:?})\n",
                 "def _fw_has(name):\n",
                 "    return int(os.path.isfile(os.path.join(remote_dir, name)))\n",
+                "def _fw_pkg(mod):\n",
+                "    return int(importlib.util.find_spec(mod) is not None)\n",
                 "print(f'[fw:gpu] vram={{vram:.1f}}GiB need_bnb={{int(vram < 32.0)}} need_tf={{int(not tf_ok)}} has_wheels={{int(has_wheels)}}')\n",
+                "print(f'[fw:pkgs] fw={{_fw_pkg(\"faster_whisper\")}} bnb={{_fw_pkg(\"bitsandbytes\")}} ld={{_fw_pkg(\"langdetect\")}} tts={{_fw_pkg(\"vieneu\")}}')\n",
                 "print(f'[fw:restored] asr={{_fw_has(\"step1_asr.json\")}} translate={{_fw_has(\"step2_translate.json\")}} qa={{_fw_has(\"step3_qa.json\")}} rewrite={{_fw_has(\"step4_rewrite.json\")}} dub={{_fw_has(\"dubbed.wav\")}}')\n",
             ),
             remote_dir = remote_dir,
@@ -531,6 +627,10 @@ impl ColabCli {
         let need_bnb = probe_out.contains("need_bnb=1");
         let need_tf = is_gemma4 && probe_out.contains("need_tf=1");
         let has_wheels = probe_out.contains("has_wheels=1");
+        let has_fw = probe_out.contains("fw=1");
+        let has_bnb = probe_out.contains("bnb=1");
+        let has_ld = probe_out.contains("ld=1");
+        let has_tts = probe_out.contains("tts=1");
         let effective_wheels_dir = wheels_dir;
 
         if !resuming || !restored.asr {
@@ -554,6 +654,8 @@ impl ColabCli {
 
         let mut config_file = tempfile::NamedTempFile::new()?;
         let gguf = crate::model::LlmModelPreset::gguf_spec_for_repo(&self.config.llm_model);
+        let has_gguf = gguf.is_some();
+        let keep_llm_warm = request.has_more_queued && !request.settings.dub_voice;
         let payload = json!({
             "jobId": request.run.job_id,
             "title": request.settings.title,
@@ -574,6 +676,8 @@ impl ColabCli {
             "llmGgufRepo": gguf.map(|(repo, _)| repo),
             "llmGgufFile": gguf.map(|(_, file)| file),
             "rewriteEnabled": request.settings.rewrite_enabled,
+            "dubVoice": request.settings.dub_voice,
+            "keepLlmWarm": keep_llm_warm,
             "driveDir": effective_drive_dir,
             "driveEnabled": self.config.drive_enabled,
             "driveFolder": self.config.drive_folder,
@@ -603,7 +707,7 @@ impl ColabCli {
         let need_llm = !resuming || !restored.translate || !restored.qa || !restored.rewrite;
         let need_tts = request.settings.dub_voice && (!resuming || !restored.dub);
         let mut packages: Vec<String> = Vec::new();
-        if need_asr && request.source.is_empty() {
+        if need_asr && request.source.is_empty() && !has_fw {
             // This release still passes the metadata_errors argument removed in PyAV 19,
             // and CTranslate2 needs libcublas.so.12 on Colab CUDA 13 images.
             packages.extend([
@@ -612,19 +716,20 @@ impl ColabCli {
                 "nvidia-cublas-cu12".into(),
             ]);
         }
-        if need_asr && request.settings.source_lang == crate::model::SourceLanguage::Auto {
+        if need_asr && request.settings.source_lang == crate::model::SourceLanguage::Auto && !has_ld
+        {
             packages.push("langdetect==1.0.9".into());
         }
-        if need_tts {
+        if need_tts && !has_tts {
             packages.extend(["vieneu".into(), "soundfile".into()]);
         }
-        if need_llm && need_tf {
+        if need_llm && need_tf && !has_gguf {
             packages.extend(["transformers>=5.10.1".into(), "accelerate".into()]);
         }
-        if need_llm && need_bnb {
+        if need_llm && need_bnb && !has_bnb && !has_gguf {
             packages.push("bitsandbytes".into());
         }
-        let require_tf = need_llm && need_tf;
+        let require_tf = need_llm && need_tf && !has_gguf;
         if !packages.is_empty() {
             if has_wheels {
                 let pkg_json = serde_json::to_string(&packages)?;
@@ -693,6 +798,39 @@ impl InferenceProvider for ColabCli {
 
     fn start(&self, run: RunId<'_>) -> Result<()> {
         let session = Self::session_name(&run);
+        let already_prepared = self
+            .prepared_sessions
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&session));
+        if already_prepared {
+            match self.run_cli(
+                &[
+                    "exec".into(),
+                    "-s".into(),
+                    session.clone(),
+                    "--timeout".into(),
+                    "20".into(),
+                ],
+                Some("print('[fw:ping]')\n"),
+                &[],
+            ) {
+                Ok((out, _)) if out.contains("[fw:ping]") => {
+                    if Self::verbose() {
+                        eprintln!("[colab:start] Reusing active Colab session {session}...");
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    if let Ok(mut set) = self.prepared_sessions.lock() {
+                        set.remove(&session);
+                    }
+                    if let Ok(mut set) = self.drive_settled_sessions.lock() {
+                        set.remove(&session);
+                    }
+                }
+            }
+        }
         let fast_retry = [
             ("COLAB_CLI_ASSIGN_RETRIES", "2"),
             ("COLAB_CLI_RETRY_BACKOFF", "5"),
@@ -738,7 +876,11 @@ impl InferenceProvider for ColabCli {
             .is_some_and(|set| set.contains(&session));
         let dub_restored = if !already_prepared {
             let restored = self.prepare_workspace(&session, &remote_dir, &request, true)?;
-            for stage in missing_prerequisite_stages(checkpoint, restored) {
+            for stage in missing_prerequisite_stages_for(
+                checkpoint,
+                restored,
+                request.settings.rewrite_enabled,
+            ) {
                 self.exec_stage(&session, &remote_dir, stage)?;
             }
             restored.dub
@@ -760,7 +902,9 @@ impl InferenceProvider for ColabCli {
                 Ok(Batch::Checkpoint)
             }
             4 => {
-                self.exec_stage(&session, &remote_dir, "rewrite")?;
+                if request.settings.rewrite_enabled {
+                    self.exec_stage(&session, &remote_dir, "rewrite")?;
+                }
                 Ok(Batch::Checkpoint)
             }
             _ => {
@@ -799,7 +943,17 @@ impl InferenceProvider for ColabCli {
                 } else {
                     None
                 };
-                self.exec_stage(&session, &remote_dir, "finalize")?;
+                let keep_warm_env = if request.has_more_queued && !request.settings.dub_voice {
+                    "1"
+                } else {
+                    "0"
+                };
+                self.exec_stage_with_env(
+                    &session,
+                    &remote_dir,
+                    "finalize",
+                    &[("FW_KEEP_LLM_WARM", keep_warm_env)],
+                )?;
                 let temp_dir = tempfile::tempdir()?;
                 let local_result = temp_dir.path().join("result.json");
                 let local_str = local_result
@@ -809,7 +963,7 @@ impl InferenceProvider for ColabCli {
                     &[
                         "download".into(),
                         "-s".into(),
-                        session,
+                        session.clone(),
                         format!("{remote_dir}/result.json"),
                         local_str.into(),
                     ],
@@ -823,6 +977,23 @@ impl InferenceProvider for ColabCli {
                         "Worker Colab trả về danh sách phụ đề rỗng.".into(),
                     ));
                 }
+                if request.has_more_queued {
+                    let cleanup_script = format!(
+                        "import shutil\nshutil.rmtree({remote_dir:?}, ignore_errors=True)\nprint('[fw:cleanup] Removed finished job dir.')\n",
+                        remote_dir = remote_dir
+                    );
+                    let _ = self.run_cli(
+                        &[
+                            "exec".into(),
+                            "-s".into(),
+                            session,
+                            "--timeout".into(),
+                            "30".into(),
+                        ],
+                        Some(&cleanup_script),
+                        &[],
+                    );
+                }
                 Ok(Batch::Review {
                     segments: parsed.segments,
                     findings: parsed.findings,
@@ -835,6 +1006,9 @@ impl InferenceProvider for ColabCli {
     fn stop(&self, run: RunId<'_>) -> Result<bool> {
         let session = Self::session_name(&run);
         if let Ok(mut set) = self.prepared_sessions.lock() {
+            set.remove(&session);
+        }
+        if let Ok(mut set) = self.drive_settled_sessions.lock() {
             set.remove(&session);
         }
         match self.run_cli(&["stop".into(), "-s".into(), session], None, &[]) {
@@ -976,6 +1150,19 @@ impl InferenceProvider for SwitchableProvider {
         });
         if let Ok(mut guard) = self.colab.write() {
             let had_none = guard.is_none();
+            let prev = guard.as_ref().map(|c| {
+                (
+                    Arc::clone(&c.prepared_sessions),
+                    Arc::clone(&c.drive_settled_sessions),
+                )
+            });
+            let next = next.map(|mut colab| {
+                if let Some((prepared, drive_settled)) = prev {
+                    colab.prepared_sessions = prepared;
+                    colab.drive_settled_sessions = drive_settled;
+                }
+                colab
+            });
             *guard = next;
             if guard.is_none() {
                 self.live.store(false, Ordering::Relaxed);
@@ -1020,7 +1207,7 @@ impl InferenceProvider for SwitchableProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::{missing_prerequisite_stages, parse_restored_checkpoints, RestoredCheckpoints};
+    use super::*;
 
     #[test]
     fn parse_restored_checkpoints_handles_full_partial_and_missing() {
@@ -1092,5 +1279,238 @@ mod tests {
             dub: false,
         };
         assert!(missing_prerequisite_stages(5, all_json).is_empty());
+    }
+
+    #[test]
+    fn colab_session_reuse_skips_second_new_and_second_drivemount() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("colab_calls.log");
+        let script_path = dir.path().join("mock_colab");
+        let script = format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import os, sys\n",
+                "args = sys.argv[1:]\n",
+                "with open({log_path:?}, 'a', encoding='utf-8') as f:\n",
+                "    f.write(' '.join(args) + '\\n')\n",
+                "cmd = args[0] if args else ''\n",
+                "if cmd == 'exec':\n",
+                "    code = sys.stdin.read()\n",
+                "    if '[fw:ping]' in code:\n",
+                "        print('[fw:ping]')\n",
+                "    elif 'FW_STAGE=finalize' in args:\n",
+                "        print('[fw:done:finalize]')\n",
+                "    elif 'shutil.rmtree' in code:\n",
+                "        with open({log_path:?}, 'a', encoding='utf-8') as f:\n",
+                "            f.write('cleanup_remote\\n')\n",
+                "        print('[fw:cleanup] Removed finished job dir.')\n",
+                "    else:\n",
+                "        print('[fw:gpu] vram=14.6GiB need_bnb=1 need_tf=0 has_wheels=0')\n",
+                "        print('[fw:pkgs] fw=0 bnb=0 ld=1 tts=1')\n",
+                "        print('[fw:restored] asr=0 translate=0 qa=0 rewrite=0 dub=0')\n",
+                "elif cmd == 'download':\n",
+                "    dst = args[-1]\n",
+                "    with open(dst, 'w', encoding='utf-8') as out:\n",
+                "        out.write('{{\"segments\":[{{\"id\":\"seg-1\",\"startMs\":0,\"endMs\":1000,\"source\":\"Hi\",\"translation\":\"Chào\",\"rewrite\":\"Chào\",\"addition\":null,\"editedTranslation\":null,\"reviewed\":false}}],\"findings\":[]}}')\n",
+            ),
+            log_path = log_path.to_str().unwrap()
+        );
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let audio = dir.path().join("audio.flac");
+        fs::write(&audio, b"fLaC").unwrap();
+
+        let cfg = ColabConfig {
+            binary: script_path,
+            gpu_candidates: vec!["T4".into()],
+            drive_enabled: true,
+            ..ColabConfig::from_env_without_token(PathBuf::from("colab"))
+        };
+        let colab = ColabCli::new(cfg);
+        let settings = crate::model::Settings::for_media(&crate::model::Media {
+            file_name: "lesson.mp4".into(),
+            bytes: 4,
+            duration_ms: 1000,
+            video: true,
+            audio_tracks: 1,
+        });
+        let run1 = RunId {
+            job_id: "job-1",
+            attempt_id: "attempt-shared-1",
+            scenario: crate::model::Scenario::Normal,
+        };
+        let run2 = RunId {
+            job_id: "job-2",
+            attempt_id: "attempt-shared-1",
+            scenario: crate::model::Scenario::Normal,
+        };
+
+        colab.start(run1).unwrap();
+        let _ = colab
+            .next_batch(BatchRequest {
+                run: RunId {
+                    job_id: "job-1",
+                    attempt_id: "attempt-shared-1",
+                    scenario: crate::model::Scenario::Normal,
+                },
+                audio_artifact: &audio,
+                checkpoint: 0,
+                duration_ms: 1000,
+                settings: &settings,
+                source: &[],
+                recovered: false,
+                has_more_queued: true,
+            })
+            .unwrap();
+
+        // checkpoint=4 with rewrite_enabled=false must skip remote exec entirely.
+        let before_rewrite = fs::read_to_string(&log_path).unwrap().lines().count();
+        let _ = colab
+            .next_batch(BatchRequest {
+                run: RunId {
+                    job_id: "job-1",
+                    attempt_id: "attempt-shared-1",
+                    scenario: crate::model::Scenario::Normal,
+                },
+                audio_artifact: &audio,
+                checkpoint: 4,
+                duration_ms: 1000,
+                settings: &settings,
+                source: &[],
+                recovered: false,
+                has_more_queued: true,
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap().lines().count(),
+            before_rewrite,
+            "checkpoint=4 with rewrite_enabled=false should skip remote exec"
+        );
+
+        // checkpoint=5 with has_more_queued=true must pass FW_KEEP_LLM_WARM=1 and clean up remote job dir.
+        let _ = colab
+            .next_batch(BatchRequest {
+                run: RunId {
+                    job_id: "job-1",
+                    attempt_id: "attempt-shared-1",
+                    scenario: crate::model::Scenario::Normal,
+                },
+                audio_artifact: &audio,
+                checkpoint: 5,
+                duration_ms: 1000,
+                settings: &settings,
+                source: &[],
+                recovered: false,
+                has_more_queued: true,
+            })
+            .unwrap();
+
+        colab.start(run2).unwrap();
+        let _ = colab
+            .next_batch(BatchRequest {
+                run: RunId {
+                    job_id: "job-2",
+                    attempt_id: "attempt-shared-1",
+                    scenario: crate::model::Scenario::Normal,
+                },
+                audio_artifact: &audio,
+                checkpoint: 0,
+                duration_ms: 1000,
+                settings: &settings,
+                source: &[],
+                recovered: false,
+                has_more_queued: false,
+            })
+            .unwrap();
+
+        let log = fs::read_to_string(&log_path).unwrap();
+        let new_count = log.lines().filter(|l| l.starts_with("new ")).count();
+        let dm_count = log.lines().filter(|l| l.starts_with("drivemount ")).count();
+        let install_lines: Vec<&str> = log.lines().filter(|l| l.starts_with("install ")).collect();
+        let warm_finalize = log
+            .lines()
+            .any(|l| l.contains("FW_STAGE=finalize") && l.contains("FW_KEEP_LLM_WARM=1"));
+        assert_eq!(new_count, 1, "expected 1 colab new, got log:\n{log}");
+        assert_eq!(dm_count, 1, "expected 1 colab drivemount, got log:\n{log}");
+        assert!(
+            install_lines.iter().all(|l| !l.contains("bitsandbytes")),
+            "GGUF preset must not install bitsandbytes upfront:\n{log}"
+        );
+        assert!(
+            warm_finalize,
+            "expected FW_KEEP_LLM_WARM=1 on finalize when has_more_queued=true:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "cleanup_remote"),
+            "expected remote job dir cleanup when has_more_queued=true:\n{log}"
+        );
+
+        assert!(colab
+            .stop(RunId {
+                job_id: "job-2",
+                attempt_id: "attempt-shared-1",
+                scenario: crate::model::Scenario::Normal,
+            })
+            .unwrap());
+        colab
+            .start(RunId {
+                job_id: "job-3",
+                attempt_id: "attempt-shared-1",
+                scenario: crate::model::Scenario::Normal,
+            })
+            .unwrap();
+        let log_after = fs::read_to_string(&log_path).unwrap();
+        let new_count_after = log_after.lines().filter(|l| l.starts_with("new ")).count();
+        assert_eq!(new_count_after, 2, "expected new after stop:\n{log_after}");
+    }
+
+    #[test]
+    fn reload_colab_preserves_active_session_tracking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let colab_bin = bin_dir.join("colab");
+        fs::write(&colab_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&colab_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let initial = ColabCli::new(ColabConfig::from_env_without_token(colab_bin));
+        initial
+            .prepared_sessions
+            .lock()
+            .unwrap()
+            .insert("fw-keep".into());
+        initial
+            .drive_settled_sessions
+            .lock()
+            .unwrap()
+            .insert("fw-keep".into());
+
+        let provider = SwitchableProvider::with_colab(Some(initial), true);
+        provider.reload_colab(ColabReload {
+            root: Some(dir.path().to_path_buf()),
+            gpu_candidates: Some(vec!["T4".into()]),
+            llm_model: None,
+            hf_token: None,
+            drive_enabled: Some(true),
+            drive_folder: Some("Speeto".into()),
+            rclone_config: None,
+        });
+
+        let reloaded = provider.current_colab().expect("colab should exist");
+        assert!(reloaded
+            .prepared_sessions
+            .lock()
+            .unwrap()
+            .contains("fw-keep"));
+        assert!(reloaded
+            .drive_settled_sessions
+            .lock()
+            .unwrap()
+            .contains("fw-keep"));
     }
 }

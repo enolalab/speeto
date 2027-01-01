@@ -549,77 +549,91 @@ def run_asr(config):
 
     # 0. Prefer faster-whisper (CTranslate2 + Silero VAD + exact word timestamps) so every cue
     #    starts at the exact speech onset and displays 1 (or at most 2 short) sentences per screen.
-    try:
-        _preload_nvidia_cuda_libs()
-        from faster_whisper import WhisperModel
+    for asr_attempt in range(2):
+        try:
+            _preload_nvidia_cuda_libs()
+            from faster_whisper import WhisperModel
 
-        fw_model = model_name
-        if fw_model.startswith("openai/whisper-"):
-            fw_model = fw_model[len("openai/whisper-") :]
-        fw_source = resolve_model_source(
-            fw_model,
-            config,
-            aliases=(f"whisper-{fw_model}", f"faster-whisper-{fw_model}"),
-        )
-        print(f"[fw:asr] Loading faster-whisper ({fw_source}) on CUDA float16 with Silero VAD...")
-        model = WhisperModel(fw_source, device="cuda", compute_type="float16")
-        print(f"[fw:asr] Source language: {src_iso or 'auto-detect'}")
-        seg_iter, info = model.transcribe(
-            str(AUDIO_PATH),
-            language=src_iso or None,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 80},
-            word_timestamps=True,
-            condition_on_previous_text=True,
-        )
-        detected_lang = getattr(info, "language", None) or src_iso
-        detected_prob = getattr(info, "language_probability", None)
-        if detected_prob is not None:
-            print(f"[fw:asr] Detected language: {detected_lang} ({detected_prob:.2f})")
-        words = []
-        raw_seg_count = 0
-        for seg in seg_iter:
-            raw_seg_count += 1
-            if seg.words:
-                for w in seg.words:
-                    if w.word and w.start is not None and w.end is not None:
-                        words.append(
-                            {
-                                "startMs": int(round(w.start * 1000)),
-                                "endMs": int(round(w.end * 1000)),
-                                "word": w.word,
-                            }
-                        )
-            elif seg.text and seg.text.strip():
-                words.append(
-                    {
-                        "startMs": int(round(seg.start * 1000)),
-                        "endMs": int(round(seg.end * 1000)),
-                        "word": seg.text.strip(),
-                    }
+            fw_model = model_name
+            if fw_model.startswith("openai/whisper-"):
+                fw_model = fw_model[len("openai/whisper-") :]
+            fw_source = resolve_model_source(
+                fw_model,
+                config,
+                aliases=(f"whisper-{fw_model}", f"faster-whisper-{fw_model}"),
+            )
+            print(f"[fw:asr] Loading faster-whisper ({fw_source}) on CUDA float16 with Silero VAD...")
+            model = WhisperModel(fw_source, device="cuda", compute_type="float16")
+            print(f"[fw:asr] Source language: {src_iso or 'auto-detect'}")
+            seg_iter, info = model.transcribe(
+                str(AUDIO_PATH),
+                language=src_iso or None,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 80},
+                word_timestamps=True,
+                condition_on_previous_text=True,
+            )
+            detected_lang = getattr(info, "language", None) or src_iso
+            detected_prob = getattr(info, "language_probability", None)
+            if detected_prob is not None:
+                print(f"[fw:asr] Detected language: {detected_lang} ({detected_prob:.2f})")
+            words = []
+            raw_seg_count = 0
+            for seg in seg_iter:
+                raw_seg_count += 1
+                if seg.words:
+                    for w in seg.words:
+                        if w.word and w.start is not None and w.end is not None:
+                            words.append(
+                                {
+                                    "startMs": int(round(w.start * 1000)),
+                                    "endMs": int(round(w.end * 1000)),
+                                    "word": w.word,
+                                }
+                            )
+                elif seg.text and seg.text.strip():
+                    words.append(
+                        {
+                            "startMs": int(round(seg.start * 1000)),
+                            "endMs": int(round(seg.end * 1000)),
+                            "word": seg.text.strip(),
+                        }
+                    )
+            del model
+            clear_cuda()
+            cues = build_sentence_cues_from_words(words, duration_ms)
+            if cues:
+                print(
+                    f"[fw:asr] faster-whisper produced {raw_seg_count} VAD segments / {len(words)} words "
+                    f"-> {len(cues)} speech-synced sentence cues."
                 )
-        del model
-        clear_cuda()
-        cues = build_sentence_cues_from_words(words, duration_ms)
-        if cues:
+                save_json(
+                    ASR_PATH,
+                    {
+                        "backend": f"faster-whisper:{fw_model}",
+                        "detectedLang": detected_lang,
+                        "cues": cues,
+                    },
+                )
+                sync_checkpoint_to_drive(config, ASR_PATH)
+                return
+            break
+        except Exception as exc:
+            if asr_attempt == 0 and _FW_LLM_CACHE:
+                print(
+                    f"[fw:asr] Unloading warm LLM and retrying faster-whisper with full VRAM ({exc!r})...",
+                    flush=True,
+                )
+                unload_llm()
+                continue
             print(
-                f"[fw:asr] faster-whisper produced {raw_seg_count} VAD segments / {len(words)} words "
-                f"-> {len(cues)} speech-synced sentence cues."
+                f"[fw:asr] faster-whisper unavailable or failed ({exc!r}); falling back to transformers...",
+                flush=True,
             )
-            save_json(
-                ASR_PATH,
-                {
-                    "backend": f"faster-whisper:{fw_model}",
-                    "detectedLang": detected_lang,
-                    "cues": cues,
-                },
-            )
-            sync_checkpoint_to_drive(config, ASR_PATH)
-            return
-    except Exception as exc:
-        print(f"[fw:asr] faster-whisper unavailable or failed ({exc!r}); falling back to transformers...")
-        clear_cuda()
+            clear_cuda()
+            break
 
+    unload_llm()
     hf_model = model_name if "/" in model_name else f"openai/whisper-{model_name}"
 
     import torch
@@ -827,7 +841,10 @@ def _load_single_llm(model_id: str, config, vram_gib: float, torch):
     # 1. Try native precision when VRAM allows.
     if can_native:
         try:
-            print(f"[fw:llm] Loading {model_id} from {source} (native {dtype_name}, VRAM={vram_gib:.1f} GiB)...")
+            print(
+                f"[fw:llm] Loading {model_id} from {source} (native {dtype_name}, VRAM={vram_gib:.1f} GiB)...",
+                flush=True,
+            )
             processor, tokenizer = load_tokenizer_or_processor()
             model = ModelCls.from_pretrained(
                 source,
@@ -838,13 +855,20 @@ def _load_single_llm(model_id: str, config, vram_gib: float, torch):
             model.eval()
             return processor, tokenizer, model, f"{model_id} ({dtype_name})"
         except Exception as exc:
-            print(f"[fw:llm] Native load of {model_id} failed ({exc!r}); trying 4-bit NF4...")
+            print(
+                f"[fw:llm] Native load of {model_id} failed ({exc!r}); trying 4-bit NF4...",
+                flush=True,
+            )
             clear_cuda()
 
     # 2. Load in 4-bit NF4 (fits Gemma 4 12B cleanly in ~7-8 GiB on both T4 16 GiB and L4 24 GiB).
+    _ensure_python_packages(["bitsandbytes"], config)
     from transformers import BitsAndBytesConfig
 
-    print(f"[fw:llm] Loading {model_id} from {source} (4-bit NF4/{dtype_name}, VRAM={vram_gib:.1f} GiB)...")
+    print(
+        f"[fw:llm] Loading {model_id} from {source} (4-bit NF4/{dtype_name}, VRAM={vram_gib:.1f} GiB)...",
+        flush=True,
+    )
     quant = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_compute_dtype=compute_dtype,
@@ -873,6 +897,20 @@ GGUF_PRESETS = {
 }
 LLAMA_SERVER_PORT = 18080
 LLAMA_SERVER_URL = f"http://127.0.0.1:{LLAMA_SERVER_PORT}"
+_LOCAL_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _cuda_arch_info():
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(0)
+            vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            return major, minor, vram_gib
+    except Exception:
+        pass
+    return 7, 5, 16.0
 
 
 def resolve_gguf_spec(model_id: str, config):
@@ -1168,6 +1206,17 @@ def start_llama_server(model_id: str, config):
     bin_path, env = ensure_llama_server(config)
     log_path = Path("/tmp/fw_llama_server.log")
 
+    major, minor, vram_gib = _cuda_arch_info()
+    is_turing_or_older = major < 8
+    if is_turing_or_older:
+        env = dict(env)
+        env.setdefault("GGML_CUDA_NO_VMM", "1")
+        flash_attn_mode = "off"
+        ctx_size = "6144"
+    else:
+        flash_attn_mode = "auto"
+        ctx_size = "8192"
+
     base_args = [
         bin_path,
         "-m",
@@ -1179,36 +1228,60 @@ def start_llama_server(model_id: str, config):
         "-ngl",
         "99",
         "-c",
-        "8192",
+        ctx_size,
         "--flash-attn",
-        "on",
+        flash_attn_mode,
         "--jinja",
         "--parallel",
         "2",
     ]
-    attempts = [base_args + ["--reasoning-budget", "0"], base_args]
+    attempts = [
+        base_args + ["--no-warmup", "--reasoning-budget", "0"],
+        base_args + ["--no-warmup"],
+        base_args,
+    ]
+    startup_timeout = 180.0
     last_err = None
     for idx, args in enumerate(attempts):
-        print(f"[fw:llm] Starting llama-server for {model_id} (Q4_K_M)...", flush=True)
+        print(
+            f"[fw:llm] Starting llama-server for {model_id} (Q4_K_M, sm_{major}{minor}, VRAM={vram_gib:.1f}GiB, fa={flash_attn_mode}, c={ctx_size})...",
+            flush=True,
+        )
         log_fh = open(log_path, "w", encoding="utf-8")
-        proc = subprocess.Popen(args, env=env, stdout=log_fh, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(
+            args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+            start_new_session=True,
+        )
         log_fh.close()
-        deadline = time.time() + 120.0
+        started = time.time()
+        deadline = started + startup_timeout
+        next_ping = started + 30.0
         while time.time() < deadline:
             if proc.poll() is not None:
                 tail = ""
                 try:
-                    tail = log_path.read_text(encoding="utf-8", errors="ignore")[-800:]
+                    tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1200:]
                 except Exception:
                     pass
                 last_err = RuntimeError(f"llama-server exited ({proc.returncode}): {tail}")
-                if idx == 0 and "--reasoning-budget" in tail:
+                if idx + 1 < len(attempts) and (
+                    "--reasoning-budget" in tail or "--no-warmup" in tail
+                ):
                     break
                 raise last_err
             try:
-                with urllib.request.urlopen(f"{LLAMA_SERVER_URL}/health", timeout=2) as resp:
+                with _LOCAL_HTTP_OPENER.open(f"{LLAMA_SERVER_URL}/health", timeout=2) as resp:
                     if resp.status == 200:
-                        print(f"[fw:llm] llama-server READY for {model_id} (GGUF Q4_K_M).", flush=True)
+                        elapsed = int(time.time() - started)
+                        print(
+                            f"[fw:llm] llama-server READY for {model_id} (GGUF Q4_K_M, {elapsed}s).",
+                            flush=True,
+                        )
                         return {
                             "backend": "llama-cpp",
                             "requested": model_id,
@@ -1219,6 +1292,13 @@ def start_llama_server(model_id: str, config):
                         }
             except Exception:
                 pass
+            now = time.time()
+            if now >= next_ping:
+                print(
+                    f"[fw:llm] Waiting for llama-server... ({int(now - started)}s)",
+                    flush=True,
+                )
+                next_ping = now + 30.0
             time.sleep(0.5)
         else:
             try:
@@ -1226,7 +1306,14 @@ def start_llama_server(model_id: str, config):
                 proc.wait(timeout=5)
             except Exception:
                 proc.kill()
-            raise RuntimeError("llama-server health check timed out after 120s.")
+            tail = ""
+            try:
+                tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1200:]
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"llama-server health check timed out after {int(startup_timeout)}s. Log tail: {tail}"
+            )
     raise last_err or RuntimeError("Failed to start llama-server.")
 
 
@@ -1247,7 +1334,7 @@ def _llama_chat_completion(bundle, system_prompt: str, user_prompt: str, max_new
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=300) as resp:
+    with _LOCAL_HTTP_OPENER.open(req, timeout=300) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     content = data["choices"][0]["message"]["content"]
     return strip_thought_blocks(str(content or ""))
@@ -1491,18 +1578,32 @@ def parse_glossary(glossary_text: str):
     return pairs
 
 
+INLINE_INDEX_RE = re.compile(r"\[\d+\]")
+ANCHOR_NUM_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
+ANCHOR_ACR_RE = re.compile(r"\b[A-Z]{2,}\b")
+
+
 def clean_single_line(text: str) -> str:
     text = strip_thought_blocks(text)
     text = re.sub(r"^(?:Bản dịch(?:\s+tiếng Việt)?|VI|Translation)\s*[:：]\s*", "", text, flags=re.I)
+    text = re.sub(r"^\s*\[\d+\]\s*", "", text)
+    text = re.sub(r"\s*\[\d+\]\s*$", "", text)
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'", "“"):
         text = text[1:-1].strip()
     return " ".join(text.split())
 
 
-def _parse_numbered_block(raw: str, count: int) -> dict:
-    """Parse numbered lines like `[1] text` or `1. text` into {1..count: cleaned_line}."""
+def _extract_anchors(text: str) -> set:
+    if not text:
+        return set()
+    return set(ANCHOR_NUM_RE.findall(text)) | set(ANCHOR_ACR_RE.findall(text))
+
+
+def _analyze_numbered_block(raw: str, count: int):
+    """Parse numbered lines and return (cleaned_map, structural_issues)."""
     cleaned = strip_thought_blocks(raw or "")
-    items = {}
+    raw_items = {}
+    issues = []
     current_idx = None
     line_re = re.compile(r"^\s*(?:\[(\d+)\]|(\d+)[\.\)])\s*(.+?)\s*$")
     for line in cleaned.splitlines():
@@ -1510,13 +1611,58 @@ def _parse_numbered_block(raw: str, count: int) -> dict:
         if m:
             idx = int(m.group(1) or m.group(2))
             if 1 <= idx <= count:
+                if idx in raw_items and "duplicate_index" not in issues:
+                    issues.append("duplicate_index")
                 current_idx = idx
-                items[idx] = m.group(3).strip()
+                raw_items[idx] = m.group(3).strip()
             else:
+                if "out_of_range_index" not in issues:
+                    issues.append("out_of_range_index")
                 current_idx = None
         elif current_idx is not None and line.strip():
-            items[current_idx] = (items[current_idx] + " " + line.strip()).strip()
-    return {idx: clean_single_line(val) for idx, val in items.items() if val.strip()}
+            raw_items[current_idx] = (raw_items[current_idx] + " " + line.strip()).strip()
+    if any(INLINE_INDEX_RE.search(val) for val in raw_items.values()):
+        issues.append("inline_marker")
+    cleaned_items = {idx: clean_single_line(val) for idx, val in raw_items.items() if val.strip()}
+    if len(cleaned_items) != count:
+        issues.append(f"incomplete_block({len(cleaned_items)}/{count})")
+    return cleaned_items, issues
+
+
+def _parse_numbered_block(raw: str, count: int) -> dict:
+    """Parse numbered lines like `[1] text` or `1. text` into {1..count: cleaned_line}."""
+    return _analyze_numbered_block(raw, count)[0]
+
+
+def _detect_block_shift(block_cues, parsed: dict) -> list:
+    """Detect duplicate adjacent translations or anchor tokens shifted to neighboring cues."""
+    issues = []
+    n = len(block_cues)
+    for j in range(n - 1):
+        a_src = " ".join(block_cues[j]["text"].lower().split())
+        b_src = " ".join(block_cues[j + 1]["text"].lower().split())
+        a_dst = " ".join(parsed.get(j + 1, "").lower().split())
+        b_dst = " ".join(parsed.get(j + 2, "").lower().split())
+        if a_dst and a_dst == b_dst and a_src != b_src:
+            if "duplicate_adjacent_line" not in issues:
+                issues.append("duplicate_adjacent_line")
+    src_anchors = [_extract_anchors(cue["text"]) for cue in block_cues]
+    dst_texts = [parsed.get(j + 1, "") for j in range(n)]
+    for j in range(n):
+        neighbor_src = set()
+        if j > 0:
+            neighbor_src |= src_anchors[j - 1]
+        if j + 1 < n:
+            neighbor_src |= src_anchors[j + 1]
+        unique_anchors = src_anchors[j] - neighbor_src
+        for tok in sorted(unique_anchors):
+            if tok in dst_texts[j]:
+                continue
+            shifted_prev = j > 0 and tok in dst_texts[j - 1]
+            shifted_next = j + 1 < n and tok in dst_texts[j + 1]
+            if shifted_prev or shifted_next:
+                issues.append(f"anchor_shift({tok}@line{j + 1})")
+    return issues
 
 
 def run_translate(config):
@@ -1584,6 +1730,7 @@ def run_translate(config):
     total_cues = len(cues)
     block_group = 2
     translated_lines = [""] * total_cues
+    block_retry_flags = []
     print(
         f"[fw:translate] Translating {total_cues} cues in {len(blocks)} blocks (size={BLOCK_SIZE})...",
         flush=True,
@@ -1597,8 +1744,12 @@ def run_translate(config):
             max_new_tokens=min(1600, 140 * max_len + 120),
             block_cjk=block_cjk,
         )
-        for (start, end, _), raw_out in zip(group, raw_group):
-            parsed = _parse_numbered_block(raw_out, end - start)
+        for offset, ((start, end, _), raw_out) in enumerate(zip(group, raw_group)):
+            b_idx = g_off + offset + 1
+            parsed, block_issues = _analyze_numbered_block(raw_out, end - start)
+            shift_issues = _detect_block_shift(cues[start:end], parsed)
+            reasons = [*block_issues, *shift_issues]
+            block_retry_flags.append((b_idx, start, end, reasons))
             for j in range(end - start):
                 translated_lines[start + j] = parsed.get(j + 1, "")
         done = group[-1][1]
@@ -1636,17 +1787,33 @@ def run_translate(config):
             return ratio < 0.15 or ratio > 1.5
         return ratio < 0.4 or ratio > 2.3
 
-    retry_indices = []
-    for i, cue in enumerate(cues):
-        translated = translated_lines[i]
-        bad_script = (not allow_cjk) and has_cjk(translated)
-        if (
-            not translated
-            or bad_script
-            or has_prompt_leak(translated)
-            or bad_length_ratio(cue["text"], translated)
-        ):
-            retry_indices.append(i)
+    retry_indices_set = set()
+    for b_idx, start, end, block_reasons in block_retry_flags:
+        bad_in_block = []
+        for i in range(start, end):
+            cue = cues[i]
+            translated = translated_lines[i]
+            bad_script = (not allow_cjk) and has_cjk(translated)
+            if (
+                not translated
+                or bad_script
+                or has_prompt_leak(translated)
+                or bad_length_ratio(cue["text"], translated)
+                or bool(INLINE_INDEX_RE.search(translated))
+            ):
+                bad_in_block.append(i)
+        if block_reasons or len(bad_in_block) >= 2:
+            reasons = list(block_reasons)
+            if not reasons and len(bad_in_block) >= 2:
+                reasons.append(f"{len(bad_in_block)}_bad_cues")
+            print(
+                f"[fw:translate] Block {b_idx} (cues {start + 1}..{end}) flagged ({', '.join(reasons)}); retrying all {end - start} cues 1-to-1.",
+                flush=True,
+            )
+            retry_indices_set.update(range(start, end))
+        else:
+            retry_indices_set.update(bad_in_block)
+    retry_indices = sorted(retry_indices_set)
 
     if retry_indices:
         print(
@@ -1678,7 +1845,12 @@ def run_translate(config):
             for idx, r_out in zip(retry_indices[off : off + 2], sub_raw):
                 retry = clean_single_line(r_out)
                 retry_bad_script = (not allow_cjk) and has_cjk(retry)
-                if retry and not retry_bad_script and not has_prompt_leak(retry):
+                if (
+                    retry
+                    and not retry_bad_script
+                    and not has_prompt_leak(retry)
+                    and not INLINE_INDEX_RE.search(retry)
+                ):
                     translated_lines[idx] = retry
                 elif (not allow_cjk) and has_cjk(translated_lines[idx]):
                     translated_lines[idx] = CJK_RE.sub("", translated_lines[idx]).strip()
@@ -1784,7 +1956,7 @@ def run_qa(config):
                 )
 
     # 2. Semantic LLM QA pass (chunked windows so long lectures never overflow context).
-    window_size = 45
+    window_size = 20
     all_windows = [
         segments[i : i + window_size] for i in range(0, len(segments), window_size)
     ]
@@ -1858,7 +2030,7 @@ def run_qa(config):
         )
 
     findings = findings[:6]
-    print(f"[fw:qa] Produced {len(findings)} QA findings.")
+    print(f"[fw:qa] Produced {len(findings)} QA findings.", flush=True)
     save_json(QA_PATH, {"findings": findings})
     sync_checkpoint_to_drive(config, QA_PATH)
 
@@ -2068,15 +2240,69 @@ def run_tts(config):
     sync_checkpoint_to_drive(config, DUB_PATH)
 
 
+def _ensure_python_packages(pkgs, config):
+    import importlib.util
+    import sys
+
+    missing = [p for p in pkgs if importlib.util.find_spec(p.split("==")[0].split(">=")[0]) is None]
+    if not missing:
+        return
+    drive_dir = get_drive_dir(config)
+    wheels_dir = (drive_dir / "wheels") if drive_dir is not None else None
+    cmd_base = (
+        ["uv", "pip", "install", "--system"]
+        if shutil.which("uv")
+        else [sys.executable, "-m", "pip", "install", "-q"]
+    )
+    if wheels_dir is not None and wheels_dir.is_dir():
+        cmd = [*cmd_base, "--find-links", str(wheels_dir), *missing]
+    else:
+        cmd = [*cmd_base, *missing]
+    print(f"[fw:install] Lazy-installing {', '.join(missing)}...", flush=True)
+    subprocess.run(cmd, check=True)
+
+
+def _should_keep_llm_warm(config) -> bool:
+    env_keep = os.environ.get("FW_KEEP_LLM_WARM")
+    want_keep = (env_keep == "1") if env_keep is not None else bool(config.get("keepLlmWarm"))
+    if not want_keep or config.get("dubVoice"):
+        return False
+    if _FW_LLM_CACHE.get("backend") != "llama-cpp":
+        return False
+    proc = _FW_LLM_CACHE.get("proc")
+    if proc is None or proc.poll() is not None:
+        return False
+    _, _, vram_gib = _cuda_arch_info()
+    low = str(_FW_LLM_CACHE.get("requested") or "").lower()
+    is_compact = any(tag in low for tag in ("e2b", "e4b", "3b", "4b", "7b", "8b"))
+    return (is_compact and vram_gib >= 13.5) or vram_gib >= 20.0
+
+
 def run_finalize(config):
-    rewrite_data = load_json(REWRITE_PATH)
     qa_data = load_json(QA_PATH)
     asr_data = load_json(ASR_PATH)
     trans_data = load_json(TRANSLATE_PATH)
+    if REWRITE_PATH.is_file():
+        segments = load_json(REWRITE_PATH)["segments"]
+    else:
+        segments = [
+            {
+                "id": seg["id"],
+                "startMs": seg["startMs"],
+                "endMs": seg["endMs"],
+                "source": seg["source"],
+                "translation": seg["translation"],
+                "rewrite": seg["translation"],
+                "addition": None,
+                "editedTranslation": None,
+                "reviewed": False,
+            }
+            for seg in trans_data.get("segments", [])
+        ]
     result = {
         "asrBackend": asr_data.get("backend", ""),
         "llmBackend": trans_data.get("llm", ""),
-        "segments": rewrite_data["segments"],
+        "segments": segments,
         "findings": qa_data["findings"],
     }
     save_json(RESULT_PATH, result)
@@ -2091,16 +2317,21 @@ def run_finalize(config):
             RCLONE_CONF_PATH.unlink()
         except Exception:
             pass
-    unload_llm()
+    if _should_keep_llm_warm(config):
+        print("[fw:finalize] Keeping llama-server warm for next batch item.", flush=True)
+    else:
+        unload_llm()
     print(
         f"[fw:finalize] Saved result.json ({len(result['segments'])} segments, "
-        f"{len(result['findings'])} findings)."
+        f"{len(result['findings'])} findings).",
+        flush=True,
     )
 
 
 def main():
     config = load_json(CONFIG_PATH)
     bootstrap_env(config)
+    print(f"[fw:stage] Entering {STAGE}...", flush=True)
     if STAGE == "asr":
         run_asr(config)
     elif STAGE == "translate":
@@ -2115,7 +2346,7 @@ def main():
         run_finalize(config)
     else:
         raise ValueError(f"Unknown stage: {STAGE}")
-    print(f"[fw:done:{STAGE}]")
+    print(f"[fw:done:{STAGE}]", flush=True)
 
 
 if __name__ == "__main__":

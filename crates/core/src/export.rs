@@ -2,9 +2,13 @@ use crate::model::{ExportFormat, ExportPreview, Job, Language, Status};
 use crate::{Error, Result};
 use serde_json::json;
 use std::fmt::Write as _;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub const MAX_LINE_CHARS: usize = 42;
 pub const MAX_CUE_CHARS: usize = MAX_LINE_CHARS * 2;
@@ -1017,6 +1021,99 @@ pub fn render_burned_video(
     render_burned_video_in(None, source, srt, output, pad_fraction, font_size, dub)
 }
 
+fn parse_ffmpeg_progress_permille(line: &str, duration_ms: u64) -> Option<u32> {
+    let trimmed = line.trim();
+    if trimmed == "progress=end" {
+        return Some(1000);
+    }
+    if duration_ms == 0 {
+        return None;
+    }
+    let us = trimmed
+        .strip_prefix("out_time_us=")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let duration_us = u128::from(duration_ms).saturating_mul(1000);
+    if duration_us == 0 {
+        return None;
+    }
+    Some((u128::from(us).saturating_mul(1000) / duration_us).min(990) as u32)
+}
+
+fn run_ffmpeg_with_progress(
+    command: &mut Command,
+    timeout: Duration,
+    duration_ms: u64,
+    progress: Option<Arc<AtomicU32>>,
+) -> Result<()> {
+    let Some(progress) = progress else {
+        return crate::media::run(command, timeout).map(|_| ());
+    };
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    command.env_clear().env("LC_ALL", "C");
+    #[cfg(windows)]
+    {
+        command.creation_flags(0x08000000);
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let out = thread::spawn(move || -> io::Result<()> {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            if let Some(permille) = parse_ffmpeg_progress_permille(&line, duration_ms) {
+                progress.fetch_max(permille, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    });
+    let err = thread::spawn(move || -> io::Result<()> {
+        let mut reader = stderr;
+        let mut buffer = [0u8; 8192];
+        while reader.read(&mut buffer)? != 0 {}
+        Ok(())
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(30)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break match result {
+                    Err(error) => Err(Error::Io(error)),
+                    _ => Err(Error::Invalid("FFmpeg vượt thời gian xử lý.".into())),
+                };
+            }
+        }
+    };
+    out.join()
+        .map_err(|_| Error::Invalid("Không thể đọc tiến trình xuất video.".into()))??;
+    err.join()
+        .map_err(|_| Error::Invalid("Không thể đọc phản hồi FFmpeg.".into()))??;
+    if !status?.success() {
+        return Err(Error::Invalid(
+            "Không thể xuất video ghép phụ đề. Hãy kiểm tra lại tệp nguồn.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Same as [`render_burned_video`], checking `<root>/bin/ffmpeg` before system paths.
 pub fn render_burned_video_in(
     root: Option<&Path>,
@@ -1026,6 +1123,33 @@ pub fn render_burned_video_in(
     pad_fraction: f64,
     font_size: u32,
     dub: Option<&Path>,
+) -> Result<()> {
+    render_burned_video_with_progress(
+        root,
+        source,
+        srt,
+        output,
+        pad_fraction,
+        font_size,
+        dub,
+        0,
+        None,
+    )
+}
+
+/// Same as [`render_burned_video_in`], optionally streaming FFmpeg progress (0..=1000)
+/// into `progress` using `-progress pipe:1 -nostats`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_burned_video_with_progress(
+    root: Option<&Path>,
+    source: &Path,
+    srt: &str,
+    output: &Path,
+    pad_fraction: f64,
+    font_size: u32,
+    dub: Option<&Path>,
+    duration_ms: u64,
+    progress: Option<Arc<AtomicU32>>,
 ) -> Result<()> {
     let ffmpeg = crate::media::executable_in("ffmpeg", root).ok_or(Error::Unavailable(
         "Cần cài FFmpeg để xuất video ghép phụ đề.",
@@ -1051,27 +1175,35 @@ pub fn render_burned_video_in(
     } else {
         command.args(["-map", "0:a?"]);
     }
-    command
-        .args([
-            "-vf",
-            &filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(output);
-    crate::media::run(&mut command, Duration::from_secs(900)).map_err(|error| match error {
+    command.args([
+        "-vf",
+        &filter,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+    ]);
+    if progress.is_some() {
+        command.args(["-progress", "pipe:1", "-nostats"]);
+    }
+    command.arg(output);
+    run_ffmpeg_with_progress(
+        &mut command,
+        Duration::from_secs(900),
+        duration_ms,
+        progress,
+    )
+    .map_err(|error| match error {
         Error::Invalid(_) => {
             Error::Invalid("Không thể xuất video ghép phụ đề. Hãy kiểm tra lại tệp nguồn.".into())
         }
@@ -1355,6 +1487,39 @@ mod tests {
             let actual = active_subtitle_cue(&job, pos, max_line);
             assert_eq!(actual, expected, "mismatch at position {pos}ms");
         }
+    }
+
+    #[test]
+    fn parse_ffmpeg_progress_permille_tracks_out_time_and_end() {
+        assert_eq!(parse_ffmpeg_progress_permille("frame=42", 10_000), None);
+        assert_eq!(
+            parse_ffmpeg_progress_permille("out_time_us=N/A", 10_000),
+            None
+        );
+        assert_eq!(
+            parse_ffmpeg_progress_permille("out_time_us=0", 10_000),
+            Some(0)
+        );
+        assert_eq!(
+            parse_ffmpeg_progress_permille("out_time_us=5000000", 10_000),
+            Some(500)
+        );
+        assert_eq!(
+            parse_ffmpeg_progress_permille("out_time_us=12000000", 10_000),
+            Some(990)
+        );
+        assert_eq!(
+            parse_ffmpeg_progress_permille("out_time_us=5000000", 0),
+            None
+        );
+        assert_eq!(
+            parse_ffmpeg_progress_permille("progress=end\n", 10_000),
+            Some(1000)
+        );
+        assert_eq!(
+            parse_ffmpeg_progress_permille("progress=end", 0),
+            Some(1000)
+        );
     }
 
     #[test]

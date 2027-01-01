@@ -716,3 +716,29 @@ Chưa có video nào hoàn tất để xuất MP4 hàng loạt.|No completed vid
 Đã dừng hàng đợi xuất MP4 (video hiện tại vẫn sẽ hoàn tất).|Stopped the MP4 export queue (the current video will finish).|已停止 MP4 导出队列（当前视频将继续完成）。|File d’export MP4 arrêtée (la vidéo en cours se terminera).|Se detuvo la cola de exportación MP4 (el vídeo actual finalizará).|MP4 書き出しキューを停止しました（現在の動画は完了します）。|MP4 내보내기 대기열을 중지했습니다 (현재 동영상은 계속 완료됩니다).|Fila de exportação MP4 interrompida (o vídeo atual será concluído).|Очередь экспорта MP4 остановлена (текущее видео завершится).
 Vui lòng chọn ít nhất 1 video để xuất MP4.|Select at least 1 video to export as MP4.|请至少选择 1 个视频以导出 MP4。|Veuillez sélectionner au moins 1 vidéo à exporter en MP4.|Selecciona al menos 1 vídeo para exportar a MP4.|MP4 書き出しする動画を 1 本以上選択してください。|MP4로 내보낼 동영상을 1개 이상 선택하세요.|Selecione pelo menos 1 vídeo para exportar como MP4.|Выберите хотя бы 1 видео для экспорта в MP4.
 ✓ Đã có giọng lồng|✓ Dubbed audio ready|✓ 配音已就绪|✓ Doublage prêt|✓ Doblaje listo|✓ 吹き替え音声あり|✓ 더빙 음성 준비됨|✓ Áudio dublado pronto|✓ Озвучка готова
+Đang xuất MP4 · Dải đen {0}% · Cỡ chữ {1} · Sub dài {2}|Exporting MP4 · Black bar {0}% · Font {1} · Line {2}|正在导出 MP4 · 黑边 {0}% · 字号 {1} · 行宽 {2}|Export MP4 · Bande {0}% · Police {1} · Ligne {2}|Exportando MP4 · Franja {0}% · Fuente {1} · Línea {2}|MP4 書き出し中 · 黒帯 {0}% · 文字 {1} · 行 {2}|MP4 내보내기 · 검은 막대 {0}% · 글꼴 {1} · 줄 {2}|Exportando MP4 · Faixa {0}% · Fonte {1} · Linha {2}|Экспорт MP4 · Полоса {0}% · Шрифт {1} · Строка {2}
+Đang xuất MP4 ({0}%)…|Exporting MP4 ({0}%)…|正在导出 MP4（{0}%）…|Export MP4 ({0}%)…|Exportando MP4 ({0}%)…|MP4 書き出し中（{0}%）…|MP4 내보내기 중 ({0}%)…|Exportando MP4 ({0}%)…|Экспорт MP4 ({0}%)…
+Đang chuẩn bị xuất…|Preparing export…|正在准备导出…|Préparation de l’export…|Preparando exportación…|書き出しを準備中…|내보내기 준비 중…|Preparando exportação…|Подготовка экспорта…
+Đang lưu…|Saving…|正在保存…|Enregistrement…|Guardando…|保存中…|저장 중…|Salvando…|Сохранение…
+Chuyển chế độ toàn màn hình|Toggle fullscreen|切换全屏|Basculer en plein écran|Alternar pantalla completa|全画面を切り替え|전체 화면 전환|Alternar tela cheia|Переключить полноэкранный режим
+Chuyển lớp nội dung|Switch content layer|切换内容图层|Changer de couche de contenu|Cambiar capa de contenido|コンテンツ層を切り替え|콘텐츠 레이어 전환|Alternar camada de conteúdo|Переключить слой контента
+Danh sách bài giảng|Lecture list|课程列表|Liste des cours|Lista de clases|講義一覧|강의 목록|Lista de aulas|Список лекций
+Hàng đợi xử lý tuần tự|Sequential queue|顺序处理队列|File séquentielle|Cola secuencial|順次処理キュー|순차 처리 대기열|Fila sequencial|Последовательная очередь
+Liên kết YouTube|YouTube link|YouTube 链接|Lien YouTube|Enlace de YouTube|YouTube リンク|YouTube 링크|Link do YouTube|Ссылка YouTube
+Mở hướng dẫn ban đầu|Open setup guide|打开初始引导|Ouvrir le guide de démarrage|Abrir guía inicial|初期ガイドを開く|초기 가이드 열기|Abrir guia inicial|Открыть руководство по настройке
+Mở hộp thoại nhập media|Open media import dialog|打开媒体导入对话框|Ouvrir la boîte d’importation|Abrir diálogo de importación|メディア読み込みダイアログを開く|미디어 가져오기 창 열기|Abrir janela de importação|Открыть окно импорта медиа
+Phím tắt|Shortcuts|快捷键|Raccourcis|Atajos|ショートカット|단축키|Atalhos|Горячие клавиши
+Phụ đề & Dải đen mặc định|Default subtitles & black bar|默认字幕与黑边|Sous-titres et bande noire par défaut|Subtítulos y franja negra predeterminados|既定の字幕・黒帯|기본 자막 및 검은 막대|Legendas e faixa preta padrão|Субтитры и чёрная полоса по умолчанию
+Phụ đề & Văn bản|Subtitles & Text|字幕与文本|Sous-titres et texte|Subtítulos y texto|字幕・テキスト|자막 및 텍스트|Legendas e texto|Субтитры и текст
+Sub dài: {0}|Line width: {0}|行宽：{0}|Longueur de ligne : {0}|Ancho de línea: {0}|1 行の文字数: {0}|줄 길이: {0}|Largura da linha: {0}|Длина строки: {0}
+THAO TÁC|ACTIONS|操作|ACTIONS|ACCIONES|操作|작업|AÇÕES|ДЕЙСТВИЯ
+Trợ giúp & Thiết lập nhanh|Help & Quick setup|帮助与快速设置|Aide et configuration rapide|Ayuda y configuración rápida|ヘルプとクイック設定|도움말 및 빠른 설정|Ajuda e configuração rápida|Справка и быстрая настройка
+Tệp video cục bộ|Local video file|本地视频文件|Fichier vidéo local|Archivo de vídeo local|ローカル動画ファイル|로컬 동영상 파일|Arquivo de vídeo local|Локальный видеофайл
+Video MP4 ghép phụ đề|Burned-in MP4 video|烧录字幕 MP4 视频|Vidéo MP4 avec sous-titres|Vídeo MP4 con subtítulos|字幕付き MP4 動画|자막 합성 MP4 동영상|Vídeo MP4 com legendas|Видео MP4 с субтитрами
+{0} cảnh báo|{0} warnings|{0} 条警告|{0} avertissements|{0} avisos|{0} 件の警告|{0}개 경고|{0} avisos|{0} предупреждений
+Đã dừng sau {0}/{1} bước checkpoint.|Stopped after {0}/{1} checkpoint steps.|已在第 {0}/{1} 个检查点步骤后停止。|Arrêté après {0}/{1} étapes de sauvegarde.|Detenido tras {0}/{1} pasos de control.|{0}/{1} チェックポイント工程で停止しました。|{0}/{1} 체크포인트 단계 후 중지되었습니다.|Parado após {0}/{1} etapas de checkpoint.|Остановлено после {0}/{1} контрольных шагов.
+Đóng hộp thoại|Close dialog|关闭对话框|Fermer la fenêtre|Cerrar diálogo|ダイアログを閉じる|대화상자 닫기|Fechar diálogo|Закрыть окно
+Độ dốc âm chỉ ra hướng giảm nhanh nhất của hàm mất mát.|The negative gradient points in the direction of steepest descent of the loss function.|负梯度指向损失函数下降最快的方向。|Le gradient négatif indique la direction de descente la plus rapide de la fonction de perte.|El gradiente negativo apunta en la dirección de descenso más rápido de la función de pérdida.|負の勾配は損失関数が最も急に減少する方向を示します。|음의 기울기는 손실 함수가 가장 빠르게 감소하는 방향을 가리킵니다.|O gradiente negativo aponta na direção de descida mais rápida da função de perda.|Отрицательный градиент указывает направление наискорейшего убывания функции потерь.
+◇ Colab mô phỏng|◇ Simulated Colab|◇ 模拟 Colab|◇ Colab simulé|◇ Colab simulado|◇ シミュレーション Colab|◇ 시뮬레이션 Colab|◇ Colab simulado|◇ Симуляция Colab
+● Colab GPU|● Colab GPU|● Colab GPU|● Colab GPU|● Colab GPU|● Colab GPU|● Colab GPU|● Colab GPU|● Colab GPU
+● Colab · Cần đăng nhập|● Colab · Sign in|● Colab · 请登录|● Colab · Connexion requise|● Colab · Iniciar sesión|● Colab · 要ログイン|● Colab · 로그인 필요|● Colab · Entrar|● Colab · Требуется вход

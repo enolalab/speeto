@@ -960,3 +960,438 @@ fn reconcile_preserves_failure_message_and_allows_resume() {
     let review = service.get(&job.id).unwrap();
     assert_eq!(review.status, Status::Review);
 }
+
+#[test]
+fn batch_queue_reuses_single_session_and_stops_once_at_end() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Trace {
+        starts: Vec<(String, String)>,
+        stops: Vec<(String, String)>,
+    }
+
+    struct RecordingProvider {
+        trace: Arc<Mutex<Trace>>,
+    }
+
+    impl InferenceProvider for RecordingProvider {
+        fn name(&self) -> &'static str {
+            "Recording"
+        }
+
+        fn start(&self, run: RunId<'_>) -> Result<()> {
+            self.trace
+                .lock()
+                .unwrap()
+                .starts
+                .push((run.job_id.into(), run.attempt_id.into()));
+            Ok(())
+        }
+
+        fn next_batch(&self, request: BatchRequest<'_>) -> Result<Batch> {
+            MockColab.next_batch(request)
+        }
+
+        fn stop(&self, run: RunId<'_>) -> Result<bool> {
+            self.trace
+                .lock()
+                .unwrap()
+                .stops
+                .push((run.job_id.into(), run.attempt_id.into()));
+            Ok(true)
+        }
+
+        fn reconcile(&self, _: RunId<'_>) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let service = Localizer::open(
+        dir.path().join("state"),
+        Box::new(FakeMedia),
+        Box::new(RecordingProvider {
+            trace: Arc::clone(&trace),
+        }),
+    )
+    .unwrap();
+    let j1 = draft(dir.path(), &service);
+    let j2 = draft(dir.path(), &service);
+    let j3 = draft(dir.path(), &service);
+    let batch = BatchSettings {
+        domain: "AI".into(),
+        audience: "Beginners".into(),
+        source_lang: SourceLanguage::En,
+        target_lang: Language::Vi,
+        profile: Profile::Balanced,
+        privacy: Privacy::Internal,
+        max_minutes: 30,
+        max_cu: 5.0,
+        glossary: String::new(),
+        simulated_consent: true,
+        scenario: Scenario::Normal,
+        dub_voice: false,
+        rewrite_enabled: false,
+    };
+    service
+        .enqueue_batch(&[j1.id.clone(), j2.id.clone(), j3.id.clone()], batch)
+        .unwrap();
+
+    for _ in 0..40 {
+        {
+            let db = service.connection().unwrap();
+            for mut record in Localizer::records(&db).unwrap() {
+                if record.job.status == Status::Running {
+                    record.job.updated_at = now() - 2000;
+                    db.execute(
+                        "UPDATE jobs SET record=?2 WHERE id=?1",
+                        params![record.job.id, serde_json::to_string(&record).unwrap()],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        service.advance().unwrap();
+        if [j1.id.as_str(), j2.id.as_str(), j3.id.as_str()]
+            .into_iter()
+            .all(|id| service.get(id).unwrap().status == Status::Review)
+        {
+            break;
+        }
+    }
+
+    for id in [&j1.id, &j2.id, &j3.id] {
+        let job = service.get(id).unwrap();
+        assert_eq!(job.status, Status::Review);
+        assert_eq!(job.cleanup, Cleanup::Stopped);
+    }
+
+    let recorded = trace.lock().unwrap();
+    assert_eq!(recorded.starts.len(), 3, "starts: {:?}", recorded.starts);
+    let first_attempt = &recorded.starts[0].1;
+    assert!(
+        recorded.starts.iter().all(|(_, a)| a == first_attempt),
+        "expected all 3 batch items to share one attempt_id, got: {:?}",
+        recorded.starts
+    );
+    assert_eq!(
+        recorded.stops.len(),
+        1,
+        "expected stop() to be called only once at the end of batch, got: {:?}",
+        recorded.stops
+    );
+    assert_eq!(recorded.stops[0].1, *first_attempt);
+}
+
+#[test]
+fn batch_handoff_stops_session_when_queue_cleared_or_prepare_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct ToggleFailMedia {
+        fail_extract: Arc<AtomicBool>,
+    }
+
+    impl MediaProcessor for ToggleFailMedia {
+        fn available(&self) -> (bool, bool) {
+            (true, true)
+        }
+
+        fn probe(&self, path: &Path) -> Result<ProbedMedia> {
+            FakeMedia.probe(path)
+        }
+
+        fn extract_audio(&self, _: &Path, output: &Path) -> Result<()> {
+            if self.fail_extract.load(Ordering::SeqCst) {
+                return Err(Error::Invalid("corrupt source media".into()));
+            }
+            fs::write(output, b"mock FLAC")?;
+            Ok(())
+        }
+    }
+
+    struct RecordingProvider {
+        stops: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl InferenceProvider for RecordingProvider {
+        fn name(&self) -> &'static str {
+            "Recording"
+        }
+
+        fn start(&self, _: RunId<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        fn next_batch(&self, request: BatchRequest<'_>) -> Result<Batch> {
+            MockColab.next_batch(request)
+        }
+
+        fn stop(&self, run: RunId<'_>) -> Result<bool> {
+            self.stops.lock().unwrap().push(run.attempt_id.into());
+            Ok(true)
+        }
+
+        fn reconcile(&self, _: RunId<'_>) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let fail_extract = Arc::new(AtomicBool::new(false));
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let service = Localizer::open(
+        dir.path().join("state"),
+        Box::new(ToggleFailMedia {
+            fail_extract: Arc::clone(&fail_extract),
+        }),
+        Box::new(RecordingProvider {
+            stops: Arc::clone(&stops),
+        }),
+    )
+    .unwrap();
+    let j1 = draft(dir.path(), &service);
+    let j2 = draft(dir.path(), &service);
+    let batch = BatchSettings {
+        domain: "AI".into(),
+        audience: "Beginners".into(),
+        source_lang: SourceLanguage::En,
+        target_lang: Language::Vi,
+        profile: Profile::Balanced,
+        privacy: Privacy::Internal,
+        max_minutes: 30,
+        max_cu: 5.0,
+        glossary: String::new(),
+        simulated_consent: true,
+        scenario: Scenario::Normal,
+        dub_voice: false,
+        rewrite_enabled: false,
+    };
+    service
+        .enqueue_batch(&[j1.id.clone(), j2.id.clone()], batch)
+        .unwrap();
+
+    // Let j1 start & prepare cleanly, then break audio extraction before j2 prepares on handoff.
+    service.advance().unwrap();
+    assert_eq!(service.get(&j1.id).unwrap().status, Status::Running);
+    fail_extract.store(true, Ordering::SeqCst);
+
+    for _ in 0..20 {
+        {
+            let db = service.connection().unwrap();
+            for mut record in Localizer::records(&db).unwrap() {
+                if record.job.status == Status::Running {
+                    record.job.updated_at = now() - 2000;
+                    db.execute(
+                        "UPDATE jobs SET record=?2 WHERE id=?1",
+                        params![record.job.id, serde_json::to_string(&record).unwrap()],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        service.advance().unwrap();
+        if service.get(&j1.id).unwrap().status == Status::Review
+            && service.get(&j2.id).unwrap().status == Status::Failed
+        {
+            break;
+        }
+    }
+
+    assert_eq!(service.get(&j1.id).unwrap().status, Status::Review);
+    assert_eq!(service.get(&j2.id).unwrap().status, Status::Failed);
+    assert_eq!(service.get(&j2.id).unwrap().cleanup, Cleanup::Stopped);
+    assert_eq!(
+        stops.lock().unwrap().len(),
+        1,
+        "handed-off session must be stopped when next queued job fails prepare"
+    );
+}
+
+#[test]
+fn batch_fault_isolation_continues_to_next_queued_job_on_failure() {
+    use std::sync::{Arc, Mutex};
+
+    struct FlakyProvider {
+        fail_job_id: String,
+        stops: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl InferenceProvider for FlakyProvider {
+        fn name(&self) -> &'static str {
+            "Flaky"
+        }
+
+        fn start(&self, _: RunId<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        fn next_batch(&self, request: BatchRequest<'_>) -> Result<Batch> {
+            if request.run.job_id == self.fail_job_id && request.checkpoint == 2 {
+                return Err(Error::Invalid("simulated step failure".into()));
+            }
+            MockColab.next_batch(request)
+        }
+
+        fn stop(&self, run: RunId<'_>) -> Result<bool> {
+            self.stops.lock().unwrap().push(run.job_id.into());
+            Ok(true)
+        }
+
+        fn reconcile(&self, _: RunId<'_>) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let service = Localizer::open(
+        dir.path().join("state"),
+        Box::new(FakeMedia),
+        Box::new(FlakyProvider {
+            fail_job_id: "placeholder".into(),
+            stops: Arc::clone(&stops),
+        }),
+    )
+    .unwrap();
+    let j1 = draft(dir.path(), &service);
+    let j2 = draft(dir.path(), &service);
+    let j3 = draft(dir.path(), &service);
+    drop(service);
+
+    let service = Localizer::open(
+        dir.path().join("state"),
+        Box::new(FakeMedia),
+        Box::new(FlakyProvider {
+            fail_job_id: j1.id.clone(),
+            stops: Arc::clone(&stops),
+        }),
+    )
+    .unwrap();
+    let batch = BatchSettings {
+        domain: "AI".into(),
+        audience: "Beginners".into(),
+        source_lang: SourceLanguage::En,
+        target_lang: Language::Vi,
+        profile: Profile::Balanced,
+        privacy: Privacy::Internal,
+        max_minutes: 30,
+        max_cu: 5.0,
+        glossary: String::new(),
+        simulated_consent: true,
+        scenario: Scenario::Normal,
+        dub_voice: false,
+        rewrite_enabled: false,
+    };
+    service
+        .enqueue_batch(&[j1.id.clone(), j2.id.clone(), j3.id.clone()], batch)
+        .unwrap();
+
+    for _ in 0..50 {
+        {
+            let db = service.connection().unwrap();
+            for mut record in Localizer::records(&db).unwrap() {
+                if record.job.status == Status::Running {
+                    record.job.updated_at = now() - 2000;
+                    db.execute(
+                        "UPDATE jobs SET record=?2 WHERE id=?1",
+                        params![record.job.id, serde_json::to_string(&record).unwrap()],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        service.advance().unwrap();
+        if service.get(&j1.id).unwrap().status == Status::Failed
+            && service.get(&j2.id).unwrap().status == Status::Review
+            && service.get(&j3.id).unwrap().status == Status::Review
+        {
+            break;
+        }
+    }
+
+    assert_eq!(service.get(&j1.id).unwrap().status, Status::Failed);
+    assert_eq!(service.get(&j1.id).unwrap().cleanup, Cleanup::Stopped);
+    assert_eq!(service.get(&j2.id).unwrap().status, Status::Review);
+    assert_eq!(service.get(&j3.id).unwrap().status, Status::Review);
+    assert_eq!(stops.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn live_batch_pre_prepares_next_queued_job_during_advance() {
+    struct LiveMockProvider;
+
+    impl InferenceProvider for LiveMockProvider {
+        fn name(&self) -> &'static str {
+            "LiveMock"
+        }
+
+        fn is_live(&self) -> bool {
+            true
+        }
+
+        fn start(&self, _: RunId<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        fn next_batch(&self, request: BatchRequest<'_>) -> Result<Batch> {
+            assert!(
+                request.has_more_queued || request.checkpoint > 0,
+                "expected has_more_queued signal"
+            );
+            MockColab.next_batch(request)
+        }
+
+        fn stop(&self, _: RunId<'_>) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn reconcile(&self, _: RunId<'_>) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let service = Localizer::open(
+        dir.path().join("state"),
+        Box::new(FakeMedia),
+        Box::new(LiveMockProvider),
+    )
+    .unwrap();
+    let j1 = draft(dir.path(), &service);
+    let j2 = draft(dir.path(), &service);
+    let batch = BatchSettings {
+        domain: "AI".into(),
+        audience: "Beginners".into(),
+        source_lang: SourceLanguage::En,
+        target_lang: Language::Vi,
+        profile: Profile::Balanced,
+        privacy: Privacy::Internal,
+        max_minutes: 30,
+        max_cu: 5.0,
+        glossary: String::new(),
+        simulated_consent: true,
+        scenario: Scenario::Normal,
+        dub_voice: false,
+        rewrite_enabled: false,
+    };
+    service
+        .enqueue_batch(&[j1.id.clone(), j2.id.clone()], batch)
+        .unwrap();
+
+    // First advance starts & prepares j1.
+    service.advance().unwrap();
+    assert_eq!(service.get(&j1.id).unwrap().status, Status::Running);
+    assert!(!service.get(&j2.id).unwrap().prepared);
+
+    // Second advance MUST NOT be blocked by the 1450ms mock throttle, and MUST pre-prepare j2 in parallel!
+    service.advance().unwrap();
+    assert_eq!(service.get(&j1.id).unwrap().completed_steps, 1);
+    assert_eq!(service.get(&j2.id).unwrap().status, Status::Queued);
+    assert!(
+        service.get(&j2.id).unwrap().prepared,
+        "j2 should be pre-prepared while j1 runs on live provider"
+    );
+}

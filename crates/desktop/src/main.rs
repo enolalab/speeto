@@ -140,6 +140,10 @@ fn configure_linux_graphics_env() {
 }
 
 fn main() -> iced::Result {
+    if std::env::args_os().len() > 1 {
+        std::process::exit(localizer_core::cli::run_env());
+    }
+
     #[cfg(target_os = "linux")]
     configure_linux_graphics_env();
 

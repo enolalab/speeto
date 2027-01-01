@@ -1373,6 +1373,7 @@ struct PendingDriveAuthState {
 
 struct DriveAuthBridge {
     ui_attached: AtomicBool,
+    open_browser: AtomicBool,
     state: Mutex<Option<PendingDriveAuthState>>,
 }
 
@@ -1380,6 +1381,7 @@ impl DriveAuthBridge {
     fn new(ui_attached: bool) -> Self {
         Self {
             ui_attached: AtomicBool::new(ui_attached),
+            open_browser: AtomicBool::new(true),
             state: Mutex::new(None),
         }
     }
@@ -1388,8 +1390,16 @@ impl DriveAuthBridge {
         self.ui_attached.load(Ordering::SeqCst)
     }
 
-    fn enable_ui(&self) {
-        self.ui_attached.store(true, Ordering::SeqCst);
+    fn set_ui_attached(&self, enabled: bool) {
+        self.ui_attached.store(enabled, Ordering::SeqCst);
+    }
+
+    fn should_open_browser(&self) -> bool {
+        self.open_browser.load(Ordering::SeqCst)
+    }
+
+    fn set_open_browser(&self, enabled: bool) {
+        self.open_browser.store(enabled, Ordering::SeqCst);
     }
 
     fn pending(&self) -> Option<DriveAuthPrompt> {
@@ -1442,7 +1452,13 @@ fn global_drive_auth() -> &'static DriveAuthBridge {
 }
 
 pub fn enable_interactive_drive_auth() {
-    global_drive_auth().enable_ui();
+    configure_interactive_drive_auth(true, true);
+}
+
+pub fn configure_interactive_drive_auth(enabled: bool, open_browser: bool) {
+    let bridge = global_drive_auth();
+    bridge.set_ui_attached(enabled);
+    bridge.set_open_browser(open_browser);
 }
 
 pub fn pending_drive_auth() -> Option<DriveAuthPrompt> {
@@ -1495,7 +1511,7 @@ pub fn run_colab_drivemount(
         use_oauth2,
         mount_timeout,
         Duration::from_secs(300),
-        true,
+        global_drive_auth().should_open_browser(),
         global_drive_auth(),
     )
 }
@@ -2250,5 +2266,25 @@ Press Enter after you have granted access... ";
         let res = handle.join().unwrap();
         assert!(res.is_err());
         assert!(bridge.pending().is_none());
+    }
+
+    #[test]
+    fn drive_auth_bridge_toggles_ui_and_browser_flags() {
+        let bridge = DriveAuthBridge::new(false);
+        assert!(!bridge.is_ui_attached());
+        assert!(bridge.should_open_browser());
+
+        bridge.set_ui_attached(true);
+        bridge.set_open_browser(false);
+        assert!(bridge.is_ui_attached());
+        assert!(!bridge.should_open_browser());
+
+        configure_interactive_drive_auth(true, false);
+        assert!(global_drive_auth().is_ui_attached());
+        assert!(!global_drive_auth().should_open_browser());
+
+        configure_interactive_drive_auth(false, true);
+        assert!(!global_drive_auth().is_ui_attached());
+        assert!(global_drive_auth().should_open_browser());
     }
 }

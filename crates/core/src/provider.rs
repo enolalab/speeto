@@ -18,6 +18,7 @@ pub struct BatchRequest<'a> {
     pub settings: &'a Settings,
     pub source: &'a [SubtitleCue],
     pub recovered: bool,
+    pub has_more_queued: bool,
 }
 
 pub enum Batch {

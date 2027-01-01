@@ -10,6 +10,7 @@ use localizer_core::youtube::{YoutubeItem, YoutubePlaylist};
 use localizer_core::Localizer;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -268,16 +269,37 @@ impl BatchDraft {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportTab {
+    #[default]
+    Text,
+    Video,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportTab {
+    #[default]
+    Youtube,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuickStartTab {
+    #[default]
+    Setup,
+    Shortcuts,
+}
+
 #[derive(Debug)]
 pub enum Modal {
     Import {
+        tab: ImportTab,
         youtube_url: String,
         probing: bool,
         playlist: Option<YoutubePlaylist>,
         selected_ids: Vec<String>,
     },
     Batch(BatchDraft),
-    Help,
     Cancel,
     Delete {
         id: String,
@@ -289,6 +311,7 @@ pub enum Modal {
         reviewed: bool,
     },
     Export {
+        tab: ExportTab,
         format: ExportFormat,
         preview: Option<ExportPreview>,
     },
@@ -379,7 +402,7 @@ pub enum Message {
     Layer(Layer),
     Resolved(bool),
     Play,
-    PlayLoaded(String, Reply<Arc<Mutex<Option<Player>>>>),
+    PlayLoaded(String, u32, Reply<Arc<Mutex<Option<Player>>>>),
     Ended,
     PlaybackError(String),
     Seek(u32),
@@ -393,6 +416,9 @@ pub enum Message {
     SaveEdit,
     Mark,
     Export,
+    ExportTab(ExportTab),
+    ImportTab(ImportTab),
+    QuickStartTab(QuickStartTab),
     Format(ExportFormat),
     Preview(ExportFormat, Reply<ExportPreview>),
     SaveExport,
@@ -402,7 +428,7 @@ pub enum Message {
     MaxLine(u32),
     SaveSubtitleStyle,
     ExportVideo,
-    VideoExported(Reply<Option<PathBuf>>),
+    ExportVideoFolderPicked(Reply<Option<PathBuf>>),
     OpenBatchExport,
     ToggleBatchExportJob(String),
     ToggleAllBatchExportJobs,
@@ -523,6 +549,9 @@ pub struct App {
     export_dir: Option<PathBuf>,
     export_done: usize,
     export_errors: Vec<String>,
+    export_progress: Arc<AtomicU32>,
+    export_started_at: Option<Instant>,
+    export_last_path: Option<PathBuf>,
     pub glossaries: Vec<Glossary>,
     pub selected_glossary: Option<String>,
     pub term_source: String,
@@ -532,6 +561,7 @@ pub struct App {
     pub tools_busy: Option<String>,
     pub hf_token_input: String,
     pub drive_folder_input: String,
+    pub quick_start_tab: QuickStartTab,
 }
 
 fn result<T>(value: localizer_core::Result<T>) -> Reply<T> {
@@ -693,6 +723,9 @@ impl App {
                 export_dir: None,
                 export_done: 0,
                 export_errors: Vec::new(),
+                export_progress: Arc::new(AtomicU32::new(0)),
+                export_started_at: None,
+                export_last_path: None,
                 glossaries: Vec::new(),
                 selected_glossary: None,
                 term_source: String::new(),
@@ -703,6 +736,7 @@ impl App {
                 hf_token_input: String::new(),
                 drive_folder_input,
                 project_filter: ProjectFilter::default(),
+                quick_start_tab: QuickStartTab::default(),
             },
             task,
         )
@@ -721,6 +755,8 @@ impl App {
             || matches!(self.modal, Some(Modal::DriveAuth { .. }));
         let ticker = if playing {
             time::every(Duration::from_millis(200)).map(|_| Message::Tick)
+        } else if self.export_active.is_some() {
+            time::every(Duration::from_millis(250)).map(|_| Message::Tick)
         } else if background_active {
             time::every(Duration::from_millis(350)).map(|_| Message::Tick)
         } else {
@@ -796,6 +832,26 @@ impl App {
         self.export_queue.len()
     }
 
+    pub fn export_item_fraction(&self) -> f32 {
+        (self.export_progress.load(Ordering::Relaxed).min(1000) as f32) / 1000.0
+    }
+
+    pub fn export_elapsed_secs(&self) -> u64 {
+        self.export_started_at
+            .map_or(0, |started| started.elapsed().as_secs())
+    }
+
+    pub fn export_overall_percent(&self) -> u32 {
+        let Some((_, current, total)) = &self.export_active else {
+            return 0;
+        };
+        let total = (*total).max(1) as f32;
+        let done = current.saturating_sub(1) as f32;
+        (((done + self.export_item_fraction()) / total) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u32
+    }
+
     fn persist_subtitle_style(&mut self) {
         if self.prefs.pad_pct == self.pad_pct
             && self.prefs.font_size == self.font_size
@@ -825,11 +881,29 @@ impl App {
         let Some((id, title, idx, total)) = self.export_queue.pop_front() else {
             self.export_active = None;
             self.export_dir = None;
+            self.export_started_at = None;
+            self.export_progress.store(0, Ordering::Relaxed);
             let done = self.export_done;
             let errors = std::mem::take(&mut self.export_errors);
+            let last_path = self.export_last_path.take();
             self.export_done = 0;
             if errors.is_empty() {
-                if done > 0 {
+                if done == 1 {
+                    if let Some(path) = last_path {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.success(&self.tr_args("Đã xuất video ghép phụ đề: {0}", &[&name]));
+                    } else {
+                        self.success(
+                            &self.tr_args(
+                                "Đã xuất xong {0} video MP4 vào thư mục đã chọn.",
+                                &[&done],
+                            ),
+                        );
+                    }
+                } else if done > 0 {
                     self.success(
                         &self.tr_args("Đã xuất xong {0} video MP4 vào thư mục đã chọn.", &[&done]),
                     );
@@ -847,19 +921,28 @@ impl App {
         let (Some(service), Some(folder)) = (self.service.clone(), self.export_dir.clone()) else {
             self.export_active = None;
             self.export_dir = None;
+            self.export_started_at = None;
+            self.export_last_path = None;
+            self.export_progress.store(0, Ordering::Relaxed);
             self.export_queue.clear();
             return Task::none();
         };
+        self.export_progress.store(0, Ordering::Relaxed);
+        if self.export_started_at.is_none() {
+            self.export_started_at = Some(Instant::now());
+        }
         self.export_active = Some((title.clone(), idx, total));
         let (pad_pct, font_size, max_line) = (self.pad_pct, self.font_size, self.max_line as usize);
+        let progress = Arc::clone(&self.export_progress);
         background(
             move || {
-                result(service.export_video(
+                result(service.export_video_with_progress(
                     &id,
                     &folder,
                     f64::from(pad_pct) / 100.0,
                     font_size,
                     max_line,
+                    Some(progress),
                 ))
             },
             move |reply| Message::BatchExportItemDone(title.clone(), idx, total, reply),
@@ -868,6 +951,7 @@ impl App {
 
     fn import_modal() -> Modal {
         Modal::Import {
+            tab: ImportTab::Youtube,
             youtube_url: String::new(),
             probing: false,
             playlist: None,
@@ -1087,6 +1171,9 @@ impl App {
     }
 
     fn seek(&mut self, ms: u32) {
+        if self.player.as_ref().is_some_and(Player::ended) {
+            self.player = None;
+        }
         self.position = ms;
         if let Some(player) = self.player.as_mut() {
             if let Err(error) = player.seek(ms) {
@@ -1858,6 +1945,10 @@ impl App {
             Message::Layer(layer) => self.layer = layer,
             Message::Resolved(value) => self.resolved = value,
             Message::Play => {
+                if self.player.as_ref().is_some_and(Player::ended) {
+                    self.player = None;
+                    self.position = 0;
+                }
                 if let Some(player) = self.player.as_mut() {
                     let paused = player.paused();
                     if let Err(error) = player.set_paused(!paused) {
@@ -1878,11 +1969,11 @@ impl App {
                             let player = Player::open(&path, video, position)?;
                             Ok(Arc::new(Mutex::new(Some(player))))
                         },
-                        move |reply| Message::PlayLoaded(target.clone(), reply),
+                        move |reply| Message::PlayLoaded(target.clone(), position, reply),
                     );
                 }
             }
-            Message::PlayLoaded(id, reply) => {
+            Message::PlayLoaded(id, opened_position, reply) => {
                 if self.page == Page::Detail
                     && self.selected.as_deref() == Some(&id)
                     && self.loading_player
@@ -1891,7 +1982,9 @@ impl App {
                     match reply {
                         Ok(player) => {
                             self.player = player.lock().ok().and_then(|mut player| player.take());
-                            self.seek(self.position);
+                            if self.position != opened_position {
+                                self.seek(self.position);
+                            }
                         }
                         Err(error) => self.error(
                             self.tr_args("Không thể phát tệp nguồn. {0}", &[&self.tr(&error)]),
@@ -1900,10 +1993,12 @@ impl App {
                 }
             }
             Message::Ended => {
-                if let Some(player) = self.player.as_mut() {
-                    let _ = player.set_paused(true);
-                    self.seek(0);
-                }
+                // Drop the GStreamer pipeline instead of calling iced_video_player's
+                // restart_stream (which seeks with Format::Default and fails on MP4/WebM,
+                // leaving a zeroed green frame). Next Play reopens cleanly at 00:00.
+                self.player = None;
+                self.loading_player = false;
+                self.position = 0;
             }
             Message::PlaybackError(error) => {
                 self.player = None;
@@ -1978,13 +2073,32 @@ impl App {
             Message::Export => {
                 self.notice = None;
                 self.modal = Some(Modal::Export {
+                    tab: ExportTab::Text,
                     format: ExportFormat::Srt,
                     preview: None,
                 });
                 return self.preview(ExportFormat::Srt);
             }
+            Message::ExportTab(next_tab) => {
+                if let Some(Modal::Export { tab, .. }) = &mut self.modal {
+                    *tab = next_tab;
+                }
+            }
+            Message::ImportTab(next_tab) => {
+                if let Some(Modal::Import { tab, .. }) = &mut self.modal {
+                    *tab = next_tab;
+                }
+            }
+            Message::QuickStartTab(next_tab) => {
+                self.quick_start_tab = next_tab;
+            }
             Message::Format(format) => {
+                let current_tab = match &self.modal {
+                    Some(Modal::Export { tab, .. }) => *tab,
+                    _ => ExportTab::Text,
+                };
                 self.modal = Some(Modal::Export {
+                    tab: current_tab,
                     format,
                     preview: None,
                 });
@@ -2060,7 +2174,9 @@ impl App {
                 }
             }
             Message::OpenBatchExport
-                if !self.busy && self.modal.is_none() && self.export_active.is_none() =>
+                if !self.busy
+                    && matches!(self.modal, None | Some(Modal::Export { .. }))
+                    && self.export_active.is_none() =>
             {
                 let ids: Vec<String> = self
                     .batch_export_eligible_jobs()
@@ -2143,6 +2259,8 @@ impl App {
                         self.export_dir = Some(folder);
                         self.export_done = 0;
                         self.export_errors.clear();
+                        self.export_last_path = None;
+                        self.export_started_at = None;
                         return self.start_next_batch_export();
                     }
                     Ok(None) => {}
@@ -2151,7 +2269,8 @@ impl App {
             }
             Message::BatchExportItemDone(title, _idx, _total, reply) => {
                 match reply {
-                    Ok(_) => {
+                    Ok(path) => {
+                        self.export_last_path = Some(path);
                         self.export_done += 1;
                     }
                     Err(error) => {
@@ -2165,42 +2284,41 @@ impl App {
                 self.success("Đã dừng hàng đợi xuất MP4 (video hiện tại vẫn sẽ hoàn tất).");
             }
             Message::ExportVideo => {
-                if !matches!(&self.modal, Some(Modal::Export { .. })) {
+                if !matches!(&self.modal, Some(Modal::Export { .. }))
+                    || self.busy
+                    || self.export_active.is_some()
+                {
                     return Task::none();
                 }
-                let (pad_pct, font_size, max_line) =
-                    (self.pad_pct, self.font_size, self.max_line as usize);
-                let Some((service, id)) = self.service.clone().zip(self.selected.clone()) else {
-                    return Task::none();
-                };
+                self.persist_subtitle_style();
                 self.busy = true;
                 return background(
-                    move || {
-                        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
-                            return Ok(None);
-                        };
-                        result(service.export_video(
-                            &id,
-                            &folder,
-                            f64::from(pad_pct) / 100.0,
-                            font_size,
-                            max_line,
-                        ))
-                        .map(Some)
-                    },
-                    Message::VideoExported,
+                    || Ok(rfd::FileDialog::new().pick_folder()),
+                    Message::ExportVideoFolderPicked,
                 );
             }
-            Message::VideoExported(reply) => {
+            Message::ExportVideoFolderPicked(reply) => {
                 self.busy = false;
                 match reply {
-                    Ok(Some(path)) => {
+                    Ok(Some(folder)) => {
+                        let Some(id) = self.selected.clone() else {
+                            return Task::none();
+                        };
+                        let title = self
+                            .jobs
+                            .iter()
+                            .find(|job| job.id == id)
+                            .map(|job| job.settings.title.clone())
+                            .unwrap_or_else(|| id.clone());
                         self.modal = None;
-                        let name = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        self.success(&self.tr_args("Đã xuất video ghép phụ đề: {0}", &[&name]));
+                        self.export_queue.clear();
+                        self.export_queue.push_back((id, title, 1, 1));
+                        self.export_dir = Some(folder);
+                        self.export_done = 0;
+                        self.export_errors.clear();
+                        self.export_last_path = None;
+                        self.export_started_at = None;
+                        return self.start_next_batch_export();
                     }
                     Ok(None) => {}
                     Err(error) => self.error(error),
@@ -2208,7 +2326,8 @@ impl App {
             }
             Message::Help => {
                 self.notice = None;
-                self.modal = Some(Modal::Help);
+                self.quick_start_tab = QuickStartTab::Shortcuts;
+                self.modal = Some(Modal::Onboarding);
             }
             Message::Cancel => {
                 self.notice = None;
@@ -2919,6 +3038,7 @@ impl App {
             }
             Message::OpenOnboarding if !self.busy => {
                 self.notice = None;
+                self.quick_start_tab = QuickStartTab::Setup;
                 self.modal = Some(Modal::Onboarding);
                 if self.tools.is_none() && self.tools_busy.is_none() {
                     if let Some(service) = self.service.clone() {
@@ -3187,6 +3307,9 @@ mod tests {
             export_dir: None,
             export_done: 0,
             export_errors: Vec::new(),
+            export_progress: Arc::new(AtomicU32::new(0)),
+            export_started_at: None,
+            export_last_path: None,
             glossaries: Vec::new(),
             selected_glossary: None,
             term_source: String::new(),
@@ -3197,6 +3320,7 @@ mod tests {
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
             project_filter: ProjectFilter::default(),
+            quick_start_tab: QuickStartTab::default(),
         };
 
         let _ = app.update(Message::Start);
@@ -3305,6 +3429,9 @@ mod tests {
             export_dir: None,
             export_done: 0,
             export_errors: Vec::new(),
+            export_progress: Arc::new(AtomicU32::new(0)),
+            export_started_at: None,
+            export_last_path: None,
             glossaries: vec![shared],
             selected_glossary: Some("gls-1".into()),
             term_source: String::new(),
@@ -3315,6 +3442,7 @@ mod tests {
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
             project_filter: ProjectFilter::default(),
+            quick_start_tab: QuickStartTab::default(),
         };
 
         let _ = app.update(Message::ApplyGlossaryToDraft("gls-1".into()));
@@ -3398,6 +3526,9 @@ mod tests {
             export_dir: None,
             export_done: 0,
             export_errors: Vec::new(),
+            export_progress: Arc::new(AtomicU32::new(0)),
+            export_started_at: None,
+            export_last_path: None,
             glossaries: Vec::new(),
             selected_glossary: None,
             term_source: String::new(),
@@ -3408,6 +3539,7 @@ mod tests {
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
             project_filter: ProjectFilter::default(),
+            quick_start_tab: QuickStartTab::default(),
         };
 
         let _ = app.update(Message::DefaultColabGpu(ColabGpuOrder::T4ThenL4));
@@ -3489,6 +3621,9 @@ mod tests {
             export_dir: None,
             export_done: 0,
             export_errors: Vec::new(),
+            export_progress: Arc::new(AtomicU32::new(0)),
+            export_started_at: None,
+            export_last_path: None,
             glossaries: Vec::new(),
             selected_glossary: None,
             term_source: String::new(),
@@ -3499,6 +3634,7 @@ mod tests {
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
             project_filter: ProjectFilter::default(),
+            quick_start_tab: QuickStartTab::default(),
         };
 
         let missing_health = Health {
@@ -3542,8 +3678,32 @@ mod tests {
         assert!(app.modal.is_none());
 
         // Manual reopen and jump to Settings work cleanly.
+        let _ = app.update(Message::Import);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Import {
+                tab: ImportTab::Youtube,
+                ..
+            })
+        ));
+        let _ = app.update(Message::ImportTab(ImportTab::Local));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Import {
+                tab: ImportTab::Local,
+                ..
+            })
+        ));
+        let _ = app.update(Message::Close);
         let _ = app.update(Message::OpenOnboarding);
         assert!(matches!(app.modal, Some(Modal::Onboarding)));
+        assert_eq!(app.quick_start_tab, QuickStartTab::Setup);
+        let _ = app.update(Message::Help);
+        assert!(matches!(app.modal, Some(Modal::Onboarding)));
+        assert_eq!(app.quick_start_tab, QuickStartTab::Shortcuts);
+        let _ = app.update(Message::QuickStartTab(QuickStartTab::Setup));
+        assert_eq!(app.quick_start_tab, QuickStartTab::Setup);
+        let _ = app.update(Message::OpenOnboarding);
         let _ = app.update(Message::OnboardingGoSettings);
         assert!(app.modal.is_none());
         assert_eq!(app.page, Page::Settings);
@@ -3629,6 +3789,9 @@ mod tests {
             export_dir: None,
             export_done: 0,
             export_errors: Vec::new(),
+            export_progress: Arc::new(AtomicU32::new(0)),
+            export_started_at: None,
+            export_last_path: None,
             glossaries: Vec::new(),
             selected_glossary: None,
             term_source: String::new(),
@@ -3639,6 +3802,7 @@ mod tests {
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
             project_filter: ProjectFilter::default(),
+            quick_start_tab: QuickStartTab::default(),
         };
 
         assert!(!app.can_retry(&app.jobs[0]));
@@ -3742,6 +3906,9 @@ mod tests {
             export_dir: None,
             export_done: 0,
             export_errors: Vec::new(),
+            export_progress: Arc::new(AtomicU32::new(0)),
+            export_started_at: None,
+            export_last_path: None,
             glossaries: Vec::new(),
             selected_glossary: None,
             term_source: String::new(),
@@ -3752,6 +3919,7 @@ mod tests {
             hf_token_input: String::new(),
             drive_folder_input: DEFAULT_DRIVE_FOLDER.into(),
             project_filter: ProjectFilter::default(),
+            quick_start_tab: QuickStartTab::default(),
         };
 
         let _ = app.update(Message::PadRatio(24));
@@ -3802,6 +3970,48 @@ mod tests {
             }
             _ => panic!("expected Modal::BatchExport"),
         }
+
+        // Single-video export folder selection activates export_active and reports progress.
+        let expected_title = app.jobs[0].settings.title.clone();
+        app.modal = Some(Modal::Export {
+            tab: ExportTab::Video,
+            format: ExportFormat::Srt,
+            preview: None,
+        });
+        let _ = app.update(Message::ExportTab(ExportTab::Text));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Export {
+                tab: ExportTab::Text,
+                ..
+            })
+        ));
+        let _ = app.update(Message::ExportTab(ExportTab::Video));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Export {
+                tab: ExportTab::Video,
+                ..
+            })
+        ));
+        app.selected = Some("vid-review".into());
+        let _ = app.update(Message::ExportVideoFolderPicked(Ok(Some(dir.clone()))));
+        assert!(app.modal.is_none());
+        assert_eq!(app.export_active.as_ref(), Some(&(expected_title, 1, 1)));
+        app.export_progress.store(0, Ordering::Relaxed);
+        assert_eq!(app.export_overall_percent(), 0);
+        app.export_progress.store(500, Ordering::Relaxed);
+        assert_eq!(app.export_overall_percent(), 50);
+        app.export_progress.store(1000, Ordering::Relaxed);
+        assert_eq!(app.export_overall_percent(), 100);
+
+        // Ending playback clears player/loading state and resets to 00:00 so replay reopens cleanly.
+        app.position = 42_500;
+        app.loading_player = true;
+        let _ = app.update(Message::Ended);
+        assert_eq!(app.position, 0);
+        assert!(!app.loading_player);
+        assert!(app.player.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
